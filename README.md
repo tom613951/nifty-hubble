@@ -1,105 +1,105 @@
-# ZF-Grabber (正方教务系统通用抢课工具)
+# ZF-Grabber
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python Version](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![Platform Support](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Scrapling](https://img.shields.io/badge/powered%20by-Scrapling-2ea44f.svg)](https://github.com/D4Vinci/Scrapling)
 
-一个为高校正方教务管理系统（新/老版本通用接口）设计的并发多线程抢课工具，并带有开箱即用的前端可视化脚本生成器。支持动态验证码识别与选课控制（`xkkz_id`）动态提取。
+面向正方教务系统的异步课程任务工具，附带一个无需构建环境、可直接在浏览器中打开的配置生成器。核心网络与页面解析层基于 Scrapling，支持浏览器 TLS 指纹、持久 Cookie、连接池和自适应元素定位。
 
-> **📌 历史版本说明：** 本项目主要以山东农业大学（SDAU）之前的老正方教务系统为例进行开发，该校目前已经更换了教务系统，本代码已无法直接用于该校新系统，但作为正方教务通用选课接口的抢课程序，其逻辑仍具有极高的技术参考与学习价值。
+> [!IMPORTANT]
+> 默认接口来自山东农业大学旧版正方教务系统，该校目前已更换系统。不同学校可能采用短信、滑块、前端 RSA/AES 加密或定制接口，需要结合实际系统适配。
 
-> **⚠️ 免责声明：** 
-> 本项目仅供技术交流与学术研究使用。请勿将此工具用于任何商业用途，请勿对任何高校教务系统进行恶意攻击。一切因使用本项目产生的后果（如学号封禁、成绩作废等）由使用者自行承担，作者不承担任何责任。
+> [!WARNING]
+> 本项目仅供技术交流与合规研究。请勿绕过访问控制、制造高频恶意请求或违反学校规定。账号封禁、选课结果异常等后果由使用者自行承担。
 
-> **⚠️ 兼容性重要提示：** 
-> 由于全国各高校的正方教务系统版本、配置和二次开发定制不同，**登录阶段的验证码校验方式以及参数加密算法可能存在很大差异**。
-> - 本项目提供的脚本默认针对 **山东农业大学 (SDAU) 之前的老正方教务系统（现已更换升级）** 开发，该校旧系统登录仅需要**普通的图形验证码**，脚本已内置 `ddddocr` 本地自动识别。
-> - 其他高校可能会启用动态短信短信验证、滑块拼图校验，或对密码等字段进行 RSA/AES 等前端强加密。如果您的学校有上述安全策略，需要对应修改 `core/grabber.py` 中的 `login` 部分以实现适配。
+## 主要变化
 
-## 🌟 项目亮点
+- 使用 `FetcherSession` 代替 `requests.Session`，由 Scrapling 统一维护 Cookie、连接池和浏览器指纹。
+- 使用 Scrapling CSS 选择器解析 `csrftoken`，并保存元素特征以应对小范围页面结构变化。
+- 使用 `asyncio` 并发执行课程任务，不再为每个任务创建独立线程。
+- 登录、查询、提交使用同一持久会话，网络错误由 Scrapling 请求重试与任务级重试共同处理。
+- WebUI 改为 GitHub 风格，支持系统深色模式、响应式布局、配置校验和安全提示。
 
-1. **可视化配置生成**：集成了一个极具科技感、响应式且完全在客户端运行的前端 UI (HTML/CSS/JS)，无需搭建复杂的 Node.js 环境，直接双击 `frontend/index.html` 即可运行。
-2. **免硬编码的动态提取**：传统抢课脚本往往需要手动抓包硬编码 `xkkz_id`，且在每次选课开始前该值都会变化。本项目脚本支持从登录重定向页面自动读取和解析所有的选课控制项，动态匹配抢课目标。
-3. **高并发多线程**：通过 `ThreadPoolExecutor` 对每个课程任务派发独立的运行线程。多门课并列开抢，抢中自动退出，极大提升抢课效率与捡漏成功率。
-4. **本地 OCR 识别**：内置 `ddddocr` 模块，无需充值任何第三方打码接口，验证码识别准确率极高，且完全在本地完成。
+## 目录结构
 
----
-
-## 📁 目录结构
-
-```
+```text
 ├── core/
-│   ├── grabber.py         # 核心抢课脚本引擎
-│   ├── config.json         # 示例配置文件 (存储个人信息与抢课列表)
-│   └── requirements.txt    # Python 依赖项声明
-│
+│   ├── grabber.py
+│   └── requirements.txt
 ├── frontend/
-│   ├── index.html         # 前端可视化页面主入口
-│   ├── style.css          # 毛玻璃科技感暗黑主题样式
-│   └── app.js             # 前端脚本打包与生成核心逻辑
-│
-├── README.md              # 项目中文说明
-└── LICENSE                # MIT 开源协议
+│   ├── index.html
+│   ├── style.css
+│   └── app.js
+├── README.md
+└── LICENSE
 ```
 
----
+## 快速开始
 
-## 🚀 快速开始
+### 1. 生成配置
 
-### 第一步：生成您的配置
+直接打开 `frontend/index.html`：
 
-1. 进入 `frontend/` 文件夹，双击 `index.html` 即可在浏览器中打开配置生成器。
-2. 输入您的**教务系统 URL**（如山东农业大学为 `http://xjw.sdau.edu.cn`）、**学号**、**密码**、学年、学期和重试间隔。
-3. 在页面中添加您需要选的所有课程（填入**课程 ID `kch_id`**，通常为一串字母/数字或UUID）。如果想要精准匹配特定老师或上课时间，可填写过滤规则。
-4. 点击 **“一键下载完整项目包 (ZIP)”**。下载解压后即可得到包含完整代码、配置和 README 的运行文件夹。
+1. 填写教务系统地址、学号、密码、学年和学期。
+2. 添加课程任务及可选的教师、时间、地点过滤条件。
+3. 点击 **Download ZIP** 获取完整本地运行包。
 
-### 第二步：配置本地 Python 环境
+页面完全在浏览器本地处理配置，不会主动上传登录凭证。生成的 `config.json` 包含明文密码，请勿提交到公开仓库。
 
-解压下载的项目文件后，在当前目录打开终端，安装项目所需的库依赖：
+### 2. 安装依赖
+
+Scrapling 需要 Python 3.10 或更高版本：
 
 ```bash
+cd core
 pip install -r requirements.txt
 ```
 
-> **提示：** `ddddocr` 在苹果 M 系列 (M1/M2/M3) 芯片的 macOS 上安装可能会提示依赖问题。苹果用户可以通过安装 Rosetta 转译的 Python 环境运行，或将终端设为以 Rosetta 打开后再进行依赖安装。
+### 3. 创建配置
 
-### 第三步：启动抢课
+将 WebUI 生成的 `config.json` 放到 `core/grabber.py` 同一目录，或首次运行脚本生成空白配置后再填写：
 
-在配置好 `config.json` 后，在终端中直接运行核心脚本：
+```json
+{
+    "base_url": "https://jw.example.edu.cn",
+    "username": "2026000000",
+    "password": "your-password",
+    "xkxnm": "2026",
+    "xkxqm": "12",
+    "retry_delay": 1.0,
+    "verify_ssl": true,
+    "impersonate": "chrome",
+    "tasks": [
+        {
+            "type": "tongshi",
+            "kch_id": "XT108010",
+            "teacher": "",
+            "sksj": "",
+            "jxdd": ""
+        }
+    ]
+}
+```
+
+`base_url` 只填写协议和域名，不要包含 `/jwglxt`。`verify_ssl` 建议保持开启，仅在旧系统证书确有问题时关闭。
+
+### 4. 启动
 
 ```bash
 python grabber.py
 ```
 
-终端将打印如下运行日志：
-```text
-[10:15:00] MainThread: 成功从 config.json 加载配置。
-[10:15:01] MainThread: 开始尝试登录正方教务系统...
-[10:15:02] MainThread: 用户 2024217038 登录成功！
-[10:15:02] MainThread: 正在获取选课类型与选课控制ID (xkkz_id)...
-[10:15:03] MainThread: 成功获取选课控制映射表: {'15': '3CF4DF7351AC4E6EE0634188C2CAEFAA', '10': '9696E6E61D1E6183E0536785C2CADAB2'}
-[10:15:03] MainThread: 开始运行抢课任务，任务数量: 2
-[10:15:03] GrabTask_0: 【大学体育 (郑亮)】抢课线程已启动 (课程代码: XT108005)
-[10:15:03] GrabTask_1: 【通识课 (经济学)】抢课线程已启动 (课程代码: 9696E6E61D1E6183E0536785C2CADAB2)
-[10:15:04] GrabTask_0: 【大学体育 (郑亮)】提交结果: {"flag":"-1","msg":"人数已满"}
-[10:15:05] GrabTask_1: 🎉【通识课 (经济学)】抢课成功！教师: 张华, 时间: 星期六第7-8节{1-8周}
-```
+## 适配说明
 
----
+课程类别目前保留原项目的两种映射：
 
-## 🛠️ 常见问题
+| `type` | 正方代码 | 用途 |
+| --- | --- | --- |
+| `tongshi` | `10` | 通识课 |
+| `tiyu` | `15` | 体育课 |
 
-- **Q: 为什么提示没有 `csrftoken`？**
-  - **A:** 请检查教务系统基础 URL 是否填写正确，通常应该以 `http://` 或 `https://` 开头，且只到主域名即可，脚本会自动拼装对应的登录路径。另外，请确认您的校园网是否正常连接。
+教师采用包含匹配，时间和地点采用完整字符串匹配。如果目标系统的路径、字段或成功标志不同，请修改 `core/grabber.py` 中对应常量和解析函数。
 
-- **Q: 为什么一直提示“登录失败”？**
-  - **A:** 通常是因为您的学号或密码有误，或者系统开启了验证码滑块等更复杂的安全机制。本工具适用于标准的验证码表单。
+## License
 
-- **Q: 课程的 `kch_id` 和类型代码 `kklxdm` 从哪里看？**
-  - **A:** 登录教务系统进入选课页面后，按 F12 打开浏览器控制台。在页面点击某一课程类型标签（如通识课、体育课），查看控制台中的网络请求（Fetch/XHR），可以找到包含 `kklxdm` 的参数。课程 ID 通常可以在课程列表接口返回的 JSON 中找到。
-
----
-
-## 📄 开源许可证
-
-本项目采用 [MIT License](LICENSE) 开源许可协议。
+[MIT](LICENSE)

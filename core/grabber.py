@@ -1,31 +1,30 @@
 # -*- coding: utf-8 -*-
-"""
-正方教务系统通用抢课脚本 (Universal Zhengfang JWGLXT Course Selector)
-支持类型: 通识课、体育课
-支持过滤: 课程号、老师名、上课时间、上课地点
-开源协议: MIT License
-"""
+"""正方教务系统通用选课脚本（Scrapling 异步版）。"""
 
+import asyncio
+import json
+import logging
 import os
 import re
 import sys
 import time
-import json
-import logging
-import threading
-from concurrent.futures import ThreadPoolExecutor
-import requests
-import ddddocr
+from urllib.parse import urlsplit
 
-# 配置日志输出
+import ddddocr
+from scrapling.fetchers import FetcherSession
+
+
 logging.basicConfig(
     level=logging.INFO,
-    format='[%(asctime)s] %(threadName)s: %(message)s',
-    datefmt='%H:%M:%S'
+    format="[%(asctime)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
 )
-logger = logging.getLogger("Grabber")
+logger = logging.getLogger("ZFGrabber")
+scrapling_logger = logging.getLogger("scrapling")
+scrapling_logger.setLevel(logging.WARNING)
+scrapling_logger.propagate = False
 
-# 默认配置（如果不存在 config.json，将使用此默认值）
+
 DEFAULT_CONFIG = {
     "base_url": "",
     "username": "",
@@ -33,324 +32,345 @@ DEFAULT_CONFIG = {
     "xkxnm": "",
     "xkxqm": "12",
     "retry_delay": 1.0,
-    "tasks": []
+    "verify_ssl": True,
+    "impersonate": "chrome",
+    "tasks": [],
 }
 
-# 请求头
-HEADERS = {
-    "Host": "",
-    "Origin": "",
-    "Referer": "",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-}
 
 class ZhengfangGrabber:
+    """使用 Scrapling 会话完成登录、解析和并发选课。"""
+
+    COURSE_TYPE_CODES = {"tongshi": "10", "tiyu": "15"}
+    LOGIN_PATH = "/jwglxt/xtgl/login_slogin.html"
+    COURSE_INDEX_PATH = "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html"
+    COURSE_QUERY_PATH = "/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
+    COURSE_SELECT_PATH = "/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html"
+
     def __init__(self, config):
-        self.config = config
-        self.base_url = config["base_url"].rstrip('/')
-        self.username = config["username"]
-        self.password = config["password"]
-        self.xkxnm = config["xkxnm"]
-        self.xkxqm = config["xkxqm"]
-        self.retry_delay = config.get("retry_delay", 1.0)
-        self.tasks = config.get("tasks", [])
-        
-        # 年级代码 (njdm_id) 取学号前4位
+        self.config = {**DEFAULT_CONFIG, **config}
+        self.base_url = str(self.config["base_url"]).rstrip("/")
+        self.username = str(self.config["username"])
+        self.password = str(self.config["password"])
+        self.xkxnm = str(self.config["xkxnm"])
+        self.xkxqm = str(self.config["xkxqm"])
+        self.retry_delay = max(float(self.config.get("retry_delay", 1.0)), 0.1)
+        self.verify_ssl = bool(self.config.get("verify_ssl", True))
+        self.impersonate = str(self.config.get("impersonate", "chrome"))
+        self.tasks = list(self.config.get("tasks", []))
         self.year = self.username[:4] if len(self.username) >= 4 else "2024"
-        
-        # 填充请求头域名和来源
-        domain = self.base_url.split("//")[-1].split("/")[0]
-        HEADERS["Host"] = domain
-        HEADERS["Origin"] = self.base_url
-        HEADERS["Referer"] = f"{self.base_url}/jwglxt/xtgl/login_slogin.html"
-        
+
         self.session = None
-        self.cookies = {}
-        self.params_tongshi = None # (kklxdm, xkkz_id)
-        self.params_tiyu = None    # (kklxdm, xkkz_id)
-        
+        self.controls = {}
         self.ocr = ddddocr.DdddOcr(show_ad=False)
-        self.lock = threading.Lock()
+        self.auth_lock = asyncio.Lock()
+        self.control_lock = asyncio.Lock()
+        self.state_lock = asyncio.Lock()
         self.success_count = 0
-        
-    def login(self):
-        """登录流程"""
-        logger.info("开始尝试登录正方教务系统...")
-        while True:
-            self.session = requests.Session()
-            try:
-                # 1. 获取登录页面和 csrftoken
-                login_url = f"{self.base_url}/jwglxt/xtgl/login_slogin.html"
-                r1 = self.session.get(
-                    login_url,
-                    params={"time": int(time.time() * 1000)},
-                    headers=HEADERS,
-                    verify=False,
-                    timeout=10
-                )
-                
-                # 正则匹配 csrftoken
-                token_match = re.search(
-                    r'<input\s+type="hidden"\s+id="csrftoken"\s+name="csrftoken"\s+value="([^"]*)"',
-                    r1.text
-                )
-                if not token_match:
-                    logger.warning("未能在登录页面中找到 csrftoken，正在重试...")
-                    time.sleep(self.retry_delay)
-                    continue
-                csrftoken = token_match.group(1)
-                
-                # 2. 获取并识别验证码
-                kaptcha_url = f"{self.base_url}/jwglxt/kaptcha"
-                captcha_data = self.session.get(
-                    kaptcha_url,
-                    params={"time": int(time.time() * 1000)},
-                    headers=HEADERS,
-                    verify=False,
-                    timeout=10
-                ).content
-                
-                captcha_code = self.ocr.classification(captcha_data)
-                
-                # 3. 提交登录
-                post_data = {
-                    "csrftoken": csrftoken,
-                    "language": "zh_CN",
-                    "yhm": self.username,
-                    "mm": self.password,
-                    "yzm": captcha_code,
-                }
-                
-                r2 = self.session.post(
-                    login_url,
-                    headers=HEADERS,
-                    params={"time": int(time.time() * 1000)},
-                    data=post_data,
-                    allow_redirects=False,
-                    verify=False,
-                    timeout=10
-                )
-                
-                if r2.status_code == 302:
-                    self.cookies = r2.cookies.get_dict()
-                    logger.info(f"用户 {self.username} 登录成功！")
-                    break
-                else:
-                    logger.warning("登录失败，正在重试...")
-                    time.sleep(self.retry_delay)
-                    
-            except Exception as e:
-                logger.error(f"登录异常: {e}，正在重试...")
-                time.sleep(self.retry_delay)
 
-    def fetch_course_controls(self):
-        """解析通识课和体育课的控制ID (xkkz_id)"""
-        logger.info("正在获取选课控制ID...")
-        while True:
-            try:
-                index_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html"
-                ref_time = int(time.time() * 1000)
-                
-                headers = HEADERS.copy()
-                headers["Referer"] = f"{self.base_url}/jwglxt/xtgl/index_initMenu.html?jsdm=&_t={ref_time}"
-                
-                response = self.session.get(
-                    index_url,
-                    headers=headers,
-                    cookies=self.cookies,
-                    params={"gnmkdm": "N253512", "layout": "default"},
-                    verify=False,
-                    timeout=10
-                )
-                
-                html = response.text
-                
-                # 匹配 queryCourse(this,('kklxdm','xkkz_id'),'','')
-                # 通识代码通常是 10，体育代码通常是 15
-                matches = re.findall(r"queryCourse\(this,\s*\('([^']+)','([^']+)'\)", html)
-                if not matches:
-                    logger.warning("未能在选课首页找到控制 ID，可能是未到选课时间，或登录已过期，正在重新登录...")
-                    self.login()
-                    time.sleep(self.retry_delay)
-                    continue
-                
-                temp_tongshi = None
-                temp_tiyu = None
-                
-                for kklxdm, xkkz_id in matches:
-                    if kklxdm == "10":
-                        temp_tongshi = (kklxdm, xkkz_id)
-                    elif kklxdm == "15":
-                        temp_tiyu = (kklxdm, xkkz_id)
-                
-                with self.lock:
-                    self.params_tongshi = temp_tongshi
-                    self.params_tiyu = temp_tiyu
-                    
-                logger.info(f"选课控制解析完毕 - 通识: {self.params_tongshi}, 体育: {self.params_tiyu}")
-                break
-                
-            except Exception as e:
-                logger.error(f"解析控制ID异常: {e}，正在重试...")
-                time.sleep(self.retry_delay)
+    def validate_config(self):
+        """在发起网络请求前检查最基本的配置。"""
+        missing = [
+            key
+            for key in ("base_url", "username", "password", "xkxnm")
+            if not str(self.config.get(key, "")).strip()
+        ]
+        if missing:
+            raise ValueError(f"配置项不能为空: {', '.join(missing)}")
 
-    def query_classes(self, kklxdm, kch_id, xkkz_id):
-        """查询教学班"""
-        query_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
-        data = {
-            "bklx_id": "0",
-            "njdm_id": self.year,
-            "xkxnm": self.xkxnm,
-            "xkxqm": self.xkxqm,
-            "kklxdm": kklxdm,
-            "kch_id": kch_id,
-            "xkkz_id": xkkz_id,
+        parsed = urlsplit(self.base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("base_url 必须是完整的 http:// 或 https:// 地址")
+        if not self.tasks:
+            raise ValueError("tasks 中至少需要配置一门课程")
+
+        for index, task in enumerate(self.tasks, start=1):
+            task_type = task.get("type", "tongshi")
+            if task_type not in self.COURSE_TYPE_CODES:
+                raise ValueError(f"第 {index} 个任务的 type 无效: {task_type}")
+            if not str(task.get("kch_id", "")).strip():
+                raise ValueError(f"第 {index} 个任务缺少 kch_id")
+
+    def url(self, path):
+        return f"{self.base_url}{path}"
+
+    def request_headers(self, referer=None):
+        """由 Scrapling 生成浏览器头，仅补充正方系统需要的来源信息。"""
+        return {
+            "Origin": self.base_url,
+            "Referer": referer or self.url(self.LOGIN_PATH),
         }
-        params = {"gnmkdm": "N253512"}
+
+    @staticmethod
+    def extract_csrf_token(page):
+        """使用 Scrapling 选择器定位 token，并允许后续页面改版时自适应。"""
+        nodes = page.css("input#csrftoken", auto_save=True)
+        if not nodes:
+            nodes = page.css("input#csrftoken", adaptive=True)
+        if not nodes:
+            nodes = page.css('input[name="csrftoken"]', auto_save=True)
+        return nodes[0].attrib.get("value") if nodes else None
+
+    @staticmethod
+    def extract_course_controls(page):
+        """从事件属性和脚本中提取 kklxdm -> xkkz_id 映射。"""
+        snippets = page.css('[onclick*="queryCourse"]::attr(onclick)').getall()
+        snippets.extend(page.css("script::text").getall())
+        source = "\n".join(snippets)
+        pattern = re.compile(
+            r"queryCourse\(\s*this\s*,\s*\(\s*['\"]([^'\"]+)['\"]\s*,"
+            r"\s*['\"]([^'\"]+)['\"]\s*\)"
+        )
+        return {course_type: control_id for course_type, control_id in pattern.findall(source)}
+
+    @staticmethod
+    def class_matches(course, task):
+        teacher = str(task.get("teacher", ""))
+        class_time = str(task.get("sksj", ""))
+        location = str(task.get("jxdd", ""))
+        teacher_value = str(course.get("jsxx", "") or "")
+        time_value = str(course.get("sksj", "") or "")
+        location_value = str(course.get("jxdd", "") or "")
+        return (
+            (not teacher or teacher in teacher_value)
+            and (not class_time or class_time == time_value)
+            and (not location or location == location_value)
+        )
+
+    async def login(self):
+        """在同一个 Scrapling 会话中完成验证码登录并保留 Cookie。"""
+        async with self.auth_lock:
+            logger.info("开始尝试登录正方教务系统…")
+            while True:
+                try:
+                    login_url = self.url(self.LOGIN_PATH)
+                    page = await self.session.get(
+                        login_url,
+                        params={"time": int(time.time() * 1000)},
+                        headers=self.request_headers(),
+                    )
+                    csrftoken = self.extract_csrf_token(page)
+                    if not csrftoken:
+                        logger.warning("登录页未找到 csrftoken，稍后重试")
+                        await asyncio.sleep(self.retry_delay)
+                        continue
+
+                    captcha = await self.session.get(
+                        self.url("/jwglxt/kaptcha"),
+                        params={"time": int(time.time() * 1000)},
+                        headers=self.request_headers(login_url),
+                    )
+                    captcha_code = await asyncio.to_thread(
+                        self.ocr.classification, captcha.body
+                    )
+
+                    response = await self.session.post(
+                        login_url,
+                        params={"time": int(time.time() * 1000)},
+                        data={
+                            "csrftoken": csrftoken,
+                            "language": "zh_CN",
+                            "yhm": self.username,
+                            "mm": self.password,
+                            "yzm": captcha_code,
+                        },
+                        headers=self.request_headers(login_url),
+                        follow_redirects=False,
+                    )
+
+                    if response.status in {301, 302, 303, 307, 308}:
+                        logger.info("用户 %s 登录成功", self.username)
+                        return
+
+                    logger.warning("登录失败或验证码错误，稍后重试")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error("登录异常: %s，稍后重试", exc)
+                await asyncio.sleep(self.retry_delay)
+
+    async def fetch_course_controls(self):
+        """解析通识课和体育课的选课控制 ID。"""
+        async with self.control_lock:
+            logger.info("正在获取选课控制 ID…")
+            while True:
+                try:
+                    referer = self.url(
+                        f"/jwglxt/xtgl/index_initMenu.html?jsdm=&_t={int(time.time() * 1000)}"
+                    )
+                    page = await self.session.get(
+                        self.url(self.COURSE_INDEX_PATH),
+                        params={"gnmkdm": "N253512", "layout": "default"},
+                        headers=self.request_headers(referer),
+                    )
+                    controls = self.extract_course_controls(page)
+                    if controls:
+                        self.controls = controls
+                        logger.info("选课控制解析完成: %s", controls)
+                        return
+
+                    logger.warning("未找到选课控制 ID，可能未到选课时间或登录已过期")
+                    await self.login()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error("解析选课控制 ID 异常: %s", exc)
+                await asyncio.sleep(self.retry_delay)
+
+    async def query_classes(self, kklxdm, kch_id, xkkz_id):
         try:
-            r = self.session.post(
-                query_url,
-                headers=HEADERS,
-                cookies=self.cookies,
-                params=params,
-                data=data,
-                verify=False,
-                timeout=5
+            response = await self.session.post(
+                self.url(self.COURSE_QUERY_PATH),
+                params={"gnmkdm": "N253512"},
+                data={
+                    "bklx_id": "0",
+                    "njdm_id": self.year,
+                    "xkxnm": self.xkxnm,
+                    "xkxqm": self.xkxqm,
+                    "kklxdm": kklxdm,
+                    "kch_id": kch_id,
+                    "xkkz_id": xkkz_id,
+                },
+                headers=self.request_headers(self.url(self.COURSE_INDEX_PATH)),
+                timeout=5,
             )
-            return r.json()
-        except Exception as e:
-            logger.debug(f"查询教学班异常: {e}")
+            payload = response.json()
+            return payload if isinstance(payload, list) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("查询教学班异常: %s", exc)
             return None
 
-    def select_class(self, jxb_ids, kch_id):
-        """选课提交"""
-        select_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html"
-        data = {
-            "jxb_ids": jxb_ids,
-            "kch_id": kch_id,
-            "qz": 0,
-        }
-        params = {"gnmkdm": "N253512"}
+    async def select_class(self, jxb_ids, kch_id):
         try:
-            r = self.session.post(
-                select_url,
-                headers=HEADERS,
-                cookies=self.cookies,
-                params=params,
-                data=data,
-                verify=False,
-                timeout=5
+            response = await self.session.post(
+                self.url(self.COURSE_SELECT_PATH),
+                params={"gnmkdm": "N253512"},
+                data={"jxb_ids": jxb_ids, "kch_id": kch_id, "qz": 0},
+                headers=self.request_headers(self.url(self.COURSE_INDEX_PATH)),
+                timeout=5,
             )
-            return r.text
-        except Exception as e:
-            logger.debug(f"提交选课请求异常: {e}")
-            return ""
+            try:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    return str(payload.get("flag", "")) == "1", payload
+            except Exception:
+                pass
+            text = response.text or ""
+            return '"flag":"1"' in text.replace(" ", ""), text
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("提交选课请求异常: %s", exc)
+            return False, ""
 
-    def run_task(self, task):
-        """抢课任务执行逻辑"""
-        task_type = task.get("type", "tongshi") # tongshi 或 tiyu
-        kch_id = task["kch_id"]
-        teacher = task.get("teacher", "")
-        sksj = task.get("sksj", "")
-        jxdd = task.get("jxdd", "")
-        
-        display_name = f"{'通识课' if task_type == 'tongshi' else '体育课'} - {kch_id}"
-        logger.info(f"【{display_name}】抢课任务已启动...")
-        
+    async def run_task(self, task, index):
+        task_type = task.get("type", "tongshi")
+        kch_id = str(task["kch_id"])
+        type_name = "通识课" if task_type == "tongshi" else "体育课"
+        display_name = f"任务 {index} · {type_name} · {kch_id}"
+        logger.info("[%s] 已启动", display_name)
+
         while True:
-            # 1. 查找对应的分类控制参数
-            if task_type == "tongshi":
-                ctrl = self.params_tongshi
-            else:
-                ctrl = self.params_tiyu
-                
-            if not ctrl:
-                logger.warning(f"【{display_name}】未获取到类别【{task_type}】的控制ID，正在重新拉取...")
-                self.fetch_course_controls()
-                time.sleep(self.retry_delay)
+            kklxdm = self.COURSE_TYPE_CODES[task_type]
+            xkkz_id = self.controls.get(kklxdm)
+            if not xkkz_id:
+                logger.warning("[%s] 未获取到控制 ID，重新解析", display_name)
+                await self.fetch_course_controls()
+                await asyncio.sleep(self.retry_delay)
                 continue
-                
-            kklxdm, xkkz_id = ctrl
-            
-            # 2. 查询该课程下的教学班列表
-            classes = self.query_classes(kklxdm, kch_id, xkkz_id)
-            if not classes:
-                time.sleep(self.retry_delay)
-                continue
-                
-            # 3. 匹配教师、时间、上课地点
-            target_class = None
-            for cl in classes:
-                jsxx = cl.get("jsxx", "") or ""
-                sksj_val = cl.get("sksj", "") or ""
-                jxdd_val = cl.get("jxdd", "") or ""
-                
-                # 教师名过滤：包含匹配 (例如 "董航" in jsxx)
-                teacher_match = (not teacher) or (teacher in jsxx)
-                # 时间过滤：相等匹配 (例如 sksj_val == "星期三第5-6节{1-16周}")
-                sksj_match = (not sksj) or (sksj_val == sksj)
-                # 地点过滤：相等匹配 (例如 jxdd_val == "5N101<br/>5N101")
-                jxdd_match = (not jxdd) or (jxdd_val == jxdd)
-                
-                if teacher_match and sksj_match and jxdd_match:
-                    target_class = cl
-                    break
-                    
-            if not target_class:
-                logger.warning(f"【{display_name}】没有匹配到符合条件的教学班 (教师: '{teacher}', 时间: '{sksj}', 地点: '{jxdd}')")
-                time.sleep(self.retry_delay)
-                continue
-                
-            jxb_ids = target_class.get("do_jxb_id")
-            if not jxb_ids:
-                logger.warning(f"【{display_name}】该教学班没有可用的 do_jxb_id")
-                time.sleep(self.retry_delay)
-                continue
-                
-            # 4. 发送选课请求
-            res = self.select_class(jxb_ids, kch_id)
-            logger.info(f"【{display_name}】选课返回: {res}")
-            
-            if '"flag":"1"' in res:
-                logger.info(f"🎉【{display_name}】抢课成功！教师: {target_class.get('jsxx')}, 时间: {target_class.get('sksj')}, 地点: {target_class.get('jxdd')}")
-                with self.lock:
-                    self.success_count += 1
-                break
-            else:
-                time.sleep(self.retry_delay)
 
-    def start(self):
-        """启动"""
-        self.login()
-        self.fetch_course_controls()
-        
-        logger.info(f"并发抢课任务开始，任务总数: {len(self.tasks)}")
-        with ThreadPoolExecutor(max_workers=len(self.tasks), thread_name_prefix="GrabTask") as executor:
-            executor.map(self.run_task, self.tasks)
-            
-        logger.info(f"抢课执行结束。成功抢到数量: {self.success_count}/{len(self.tasks)}")
+            classes = await self.query_classes(kklxdm, kch_id, xkkz_id)
+            if not classes:
+                await asyncio.sleep(self.retry_delay)
+                continue
+
+            target = next(
+                (course for course in classes if self.class_matches(course, task)),
+                None,
+            )
+            if not target:
+                logger.warning("[%s] 暂无符合过滤条件的教学班", display_name)
+                await asyncio.sleep(self.retry_delay)
+                continue
+
+            jxb_ids = target.get("do_jxb_id")
+            if not jxb_ids:
+                logger.warning("[%s] 教学班缺少 do_jxb_id", display_name)
+                await asyncio.sleep(self.retry_delay)
+                continue
+
+            success, result = await self.select_class(jxb_ids, kch_id)
+            logger.info("[%s] 选课返回: %s", display_name, result)
+            if success:
+                logger.info(
+                    "[%s] 选课成功！教师: %s，时间: %s，地点: %s",
+                    display_name,
+                    target.get("jsxx", ""),
+                    target.get("sksj", ""),
+                    target.get("jxdd", ""),
+                )
+                async with self.state_lock:
+                    self.success_count += 1
+                return
+
+            await asyncio.sleep(self.retry_delay)
+
+    async def start(self):
+        self.validate_config()
+        async with FetcherSession(
+            impersonate=self.impersonate,
+            stealthy_headers=True,
+            verify=self.verify_ssl,
+            follow_redirects=True,
+            timeout=10,
+            retries=2,
+            retry_delay=self.retry_delay,
+            selector_config={"adaptive": True},
+        ) as session:
+            self.session = session
+            await self.login()
+            await self.fetch_course_controls()
+
+            logger.info("异步并发任务开始，任务总数: %s", len(self.tasks))
+            await asyncio.gather(
+                *(
+                    self.run_task(task, index)
+                    for index, task in enumerate(self.tasks, start=1)
+                )
+            )
+            logger.info(
+                "任务执行结束。成功数量: %s/%s",
+                self.success_count,
+                len(self.tasks),
+            )
+        self.session = None
+
+
+def load_config(config_path):
+    if not os.path.exists(config_path):
+        with open(config_path, "w", encoding="utf-8") as file:
+            json.dump(DEFAULT_CONFIG, file, indent=4, ensure_ascii=False)
+        raise FileNotFoundError(f"已生成默认配置，请填写后重试: {config_path}")
+
+    with open(config_path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
 
 def main():
-    config = DEFAULT_CONFIG
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-    
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-            logger.info(f"已加载配置文件: {config_path}")
-        except Exception as e:
-            logger.error(f"读取 {config_path} 失败: {e}，将使用默认配置。")
-    else:
-        logger.warning(f"配置文件不存在，将生成默认配置文件: {config_path}")
-        try:
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"生成默认配置文件失败: {e}")
-            
-    grabber = ZhengfangGrabber(config)
-    grabber.start()
+    try:
+        config = load_config(config_path)
+        logger.info("已加载配置文件: %s", config_path)
+        asyncio.run(ZhengfangGrabber(config).start())
+    except KeyboardInterrupt:
+        logger.info("用户已停止任务")
+    except Exception as exc:
+        logger.error("程序退出: %s", exc)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

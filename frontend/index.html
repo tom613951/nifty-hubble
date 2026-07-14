@@ -3,212 +3,215 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>正方教务抢课脚本在线生成器 | ZF-Grabber Generator</title>
-    <meta name="description" content="一个为正方教务系统设计的通用抢课脚本生成与配置工具。输入教务系统地址和抢课课表即可一键生成高度并发的 Python 抢课脚本。">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <title>ZF-Grabber · 配置生成器</title>
+    <meta name="description" content="为正方教务系统生成基于 Scrapling 的异步选课配置与运行脚本。">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <!-- 动态背景特效 -->
-    <div class="bg-glow-container">
-        <div class="glow-orb orb-1"></div>
-        <div class="glow-orb orb-2"></div>
-        <div class="glow-orb orb-3"></div>
-    </div>
-
-    <div class="app-container">
-        <!-- 头部 -->
-        <header class="app-header">
-            <div class="header-logo">
-                <i class="fa-solid fa-bolt logo-icon"></i>
-                <div class="logo-text">
-                    <h1>ZF-Grabber</h1>
-                    <span>正方教务通用抢课工具</span>
-                </div>
+    <header class="site-header">
+        <div class="site-header-inner">
+            <a class="brand-mark" href="https://github.com/tom613951/ZFGrabber" target="_blank" rel="noreferrer" aria-label="打开 ZF-Grabber GitHub 仓库">
+                <i class="fa-brands fa-github" aria-hidden="true"></i>
+            </a>
+            <div class="site-search" aria-hidden="true">
+                <i class="fa-solid fa-magnifying-glass"></i>
+                <span>Search or jump to…</span>
+                <kbd>/</kbd>
             </div>
-            <div class="header-actions">
-                <a href="https://github.com/tom613951/nifty-hubble" target="_blank" class="github-btn" id="btn-github-link">
-                    <i class="fa-brands fa-github"></i> GitHub 仓库
+            <div class="site-header-actions">
+                <span class="header-pill"><i class="fa-regular fa-circle-check"></i> Local only</span>
+                <a class="icon-button" href="https://github.com/tom613951/ZFGrabber" target="_blank" rel="noreferrer" title="在 GitHub 查看">
+                    <i class="fa-solid fa-arrow-up-right-from-square"></i>
                 </a>
             </div>
-        </header>
+        </div>
+    </header>
 
-        <!-- 主体 -->
-        <main class="app-main">
-            <!-- 提示横幅 -->
-            <div class="system-notice-banner glass-card">
-                <i class="fa-solid fa-circle-exclamation notice-icon"></i>
-                <div class="notice-content">
-                    <h3>系统历史版本与兼容性特别提示</h3>
-                    <p>本项目主要针对 <strong>山东农业大学 (SDAU) 之前的老正方教务系统</strong> 开发（目前该校已更换升级教务系统，本代码对新系统不再适用）。由于各高校的正方教务系统版本、配置和安全策略不同（如登录验证码校验、参数加密算法等），非此版本系统的学校使用时，需根据实际接口修改 <code>core/grabber.py</code> 中的登录验证逻辑以作适配。</p>
+    <section class="repo-header">
+        <div class="page-width">
+            <div class="repo-title-row">
+                <div class="repo-identity">
+                    <i class="fa-solid fa-book-bookmark repo-icon" aria-hidden="true"></i>
+                    <h1><a href="https://github.com/tom613951" target="_blank" rel="noreferrer">tom613951</a><span>/</span><strong>ZFGrabber</strong></h1>
+                    <span class="visibility-badge">Public</span>
                 </div>
+                <a href="https://github.com/tom613951/ZFGrabber" target="_blank" rel="noreferrer" class="btn btn-default">
+                    <i class="fa-regular fa-star"></i> Star
+                </a>
             </div>
+            <nav class="repo-nav" aria-label="项目导航">
+                <a class="active" href="#generator"><i class="fa-solid fa-code"></i> Generator</a>
+                <a href="#tasks"><i class="fa-regular fa-circle-dot"></i> Courses <span class="counter" id="task-count">0</span></a>
+                <a href="#preview"><i class="fa-regular fa-file-code"></i> Preview</a>
+            </nav>
+        </div>
+    </section>
 
-            <!-- 左侧：表单配置区域 -->
-            <section class="config-section">
-                <div class="card glass-card">
-                    <div class="card-header">
-                        <h2><i class="fa-solid fa-sliders"></i> 基础配置</h2>
-                        <p>请填写您的学校教务系统信息与登录凭证</p>
-                    </div>
-                    <div class="card-body">
-                        <div class="form-group">
-                            <label for="input-base-url">教务系统 Base URL</label>
-                            <div class="input-wrapper">
-                                <i class="fa-solid fa-link input-icon"></i>
-                                <input type="url" id="input-base-url" placeholder="如 http://xjw.sdau.edu.cn" value="">
-                            </div>
-                        </div>
+    <main class="page-width page-main" id="generator">
+        <section class="notice-banner" aria-labelledby="compatibility-title">
+            <i class="fa-solid fa-triangle-exclamation notice-icon" aria-hidden="true"></i>
+            <div>
+                <h2 id="compatibility-title">使用前请确认系统兼容性</h2>
+                <p>默认流程针对山东农业大学旧版正方教务系统。不同学校可能使用短信、滑块或前端加密；请先核对接口，并遵守学校规定。生成内容只在当前浏览器中处理，不会上传登录凭证。</p>
+            </div>
+        </section>
 
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label for="input-username">学号 / 用户名</label>
-                                <div class="input-wrapper">
-                                    <i class="fa-solid fa-user input-icon"></i>
-                                    <input type="text" id="input-username" placeholder="请输入学号" value="">
-                                </div>
-                            </div>
-                            <div class="form-group">
-                                <label for="input-password">密码</label>
-                                <div class="input-wrapper">
-                                    <i class="fa-solid fa-lock input-icon"></i>
-                                    <input type="password" id="input-password" placeholder="请输入教务系统密码" value="">
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label for="input-xkxnm">学年 (xkxnm)</label>
-                                <div class="input-wrapper">
-                                    <i class="fa-solid fa-calendar input-icon"></i>
-                                    <input type="text" id="input-xkxnm" placeholder="如 2024" value="">
-                                </div>
-                            </div>
-                            <div class="form-group">
-                                <label for="input-xkxqm">学期 (xkxqm)</label>
-                                <div class="input-wrapper">
-                                    <i class="fa-solid fa-clock-rotate-left input-icon"></i>
-                                    <select id="input-xkxqm">
-                                        <option value="3">上学期 (3)</option>
-                                        <option value="12" selected>下学期 (12)</option>
-                                    </select>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="form-group">
-                            <label for="input-retry-delay">请求重试间隔 (秒)</label>
-                            <div class="input-wrapper">
-                                <i class="fa-solid fa-gauge-high input-icon"></i>
-                                <input type="number" id="input-retry-delay" step="0.1" min="0.1" value="1.0">
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 抢课课表 -->
-                <div class="card glass-card tasks-card">
-                    <div class="card-header flex-header">
+        <div class="workspace-grid">
+            <section class="config-column" aria-label="脚本配置">
+                <article class="box">
+                    <header class="box-header">
                         <div>
-                            <h2><i class="fa-solid fa-list-check"></i> 抢课列表</h2>
-                            <p>添加需要并发抢课的目标课程配置</p>
+                            <h2>Repository settings</h2>
+                            <p>配置目标系统、登录信息和 Scrapling 请求选项。</p>
                         </div>
-                        <button type="button" class="btn btn-primary-outline" id="btn-add-task">
-                            <i class="fa-solid fa-plus"></i> 添加课程
+                        <span class="status-label"><span class="status-dot"></span> Scrapling</span>
+                    </header>
+                    <div class="box-body">
+                        <div class="form-group">
+                            <label for="input-base-url">教务系统地址 <span class="required">*</span></label>
+                            <input type="url" id="input-base-url" placeholder="https://jw.example.edu.cn" autocomplete="url">
+                            <p class="form-note">填写协议和域名即可，不要包含 <code>/jwglxt</code>。</p>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="input-username">学号 / 用户名 <span class="required">*</span></label>
+                                <input type="text" id="input-username" placeholder="2024000000" autocomplete="username">
+                            </div>
+                            <div class="form-group">
+                                <label for="input-password">密码 <span class="required">*</span></label>
+                                <input type="password" id="input-password" placeholder="输入教务系统密码" autocomplete="current-password">
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="input-xkxnm">学年 <span class="required">*</span></label>
+                                <input type="text" id="input-xkxnm" inputmode="numeric" placeholder="2026">
+                            </div>
+                            <div class="form-group">
+                                <label for="input-xkxqm">学期</label>
+                                <select id="input-xkxqm">
+                                    <option value="3">上学期 (3)</option>
+                                    <option value="12" selected>下学期 (12)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="input-retry-delay">重试间隔</label>
+                                <div class="input-suffix">
+                                    <input type="number" id="input-retry-delay" step="0.1" min="0.1" value="1.0">
+                                    <span>秒</span>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="input-impersonate">浏览器指纹</label>
+                                <select id="input-impersonate">
+                                    <option value="chrome" selected>Chrome</option>
+                                    <option value="edge">Edge</option>
+                                    <option value="firefox">Firefox</option>
+                                    <option value="safari">Safari</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <label class="checkbox-row" for="input-verify-ssl">
+                            <input type="checkbox" id="input-verify-ssl" checked>
+                            <span>
+                                <strong>验证 HTTPS 证书</strong>
+                                <small>建议保持开启；只有校内旧系统证书异常时再关闭。</small>
+                            </span>
+                        </label>
+                    </div>
+                </article>
+
+                <article class="box" id="tasks">
+                    <header class="box-header">
+                        <div>
+                            <h2>Course targets</h2>
+                            <p>每门课程会作为独立异步任务并发执行。</p>
+                        </div>
+                        <button type="button" class="btn btn-default" id="btn-add-task">
+                            <i class="fa-solid fa-plus"></i> Add course
                         </button>
-                    </div>
-                    <div class="card-body">
-                        <div id="tasks-container" class="tasks-container">
-                            <!-- 动态任务条目将插入这里 -->
-                        </div>
+                    </header>
+                    <div class="box-body tasks-body">
+                        <div id="tasks-container" class="tasks-container"></div>
                         <div id="empty-state" class="empty-state">
-                            <i class="fa-solid fa-graduation-cap empty-icon"></i>
-                            <p>目前还没有添加任何抢课任务，点击“添加课程”开始配置。</p>
+                            <div class="empty-icon"><i class="fa-solid fa-code-branch"></i></div>
+                            <h3>No courses yet</h3>
+                            <p>添加第一门课程后，配置预览会立即更新。</p>
+                            <button type="button" class="btn btn-primary" id="btn-add-first-task">Add your first course</button>
                         </div>
                     </div>
-                </div>
+                </article>
             </section>
 
-            <!-- 右侧：生成与代码预览 -->
-            <section class="preview-section">
-                <div class="card glass-card code-preview-card">
-                    <div class="card-header tabs-header">
-                        <div class="preview-tabs">
-                            <button type="button" class="tab-btn active" data-tab="tab-config" id="tab-btn-config">
-                                <i class="fa-solid fa-file-code"></i> config.json
+            <aside class="preview-column" id="preview">
+                <article class="box code-box">
+                    <header class="code-box-header">
+                        <div class="preview-tabs" role="tablist" aria-label="文件预览">
+                            <button type="button" class="tab-btn active" data-tab="tab-config" id="tab-btn-config" role="tab" aria-selected="true">
+                                <i class="fa-solid fa-code"></i> config.json
                             </button>
-                            <button type="button" class="tab-btn" data-tab="tab-grabber" id="tab-btn-grabber">
+                            <button type="button" class="tab-btn" data-tab="tab-grabber" id="tab-btn-grabber" role="tab" aria-selected="false">
                                 <i class="fa-brands fa-python"></i> grabber.py
                             </button>
-                            <button type="button" class="tab-btn" data-tab="tab-readme" id="tab-btn-readme">
-                                <i class="fa-solid fa-circle-info"></i> 运行指南
+                            <button type="button" class="tab-btn" data-tab="tab-readme" id="tab-btn-readme" role="tab" aria-selected="false">
+                                <i class="fa-regular fa-circle-question"></i> Guide
                             </button>
                         </div>
                         <div class="preview-actions">
-                            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-code" title="复制当前代码">
-                                <i class="fa-regular fa-copy"></i> 复制
-                            </button>
-                            <button type="button" class="btn btn-primary btn-sm" id="btn-download-file" title="下载当前文件">
-                                <i class="fa-solid fa-download"></i> 下载
-                            </button>
+                            <button type="button" class="icon-button light" id="btn-copy-code" title="复制当前文件" aria-label="复制当前文件"><i class="fa-regular fa-copy"></i></button>
+                            <button type="button" class="icon-button light" id="btn-download-file" title="下载当前文件" aria-label="下载当前文件"><i class="fa-solid fa-download"></i></button>
                         </div>
-                    </div>
-                    <div class="card-body no-padding">
-                        <!-- config.json 预览 -->
-                        <div class="tab-content active" id="tab-config">
-                            <pre><code class="language-json" id="code-config-json"></code></pre>
+                    </header>
+                    <div class="code-body">
+                        <div class="tab-content active" id="tab-config" role="tabpanel">
+                            <pre><code id="code-config-json"></code></pre>
                         </div>
-                        <!-- grabber.py 预览 -->
-                        <div class="tab-content" id="tab-grabber">
-                            <pre><code class="language-python" id="code-grabber-py"></code></pre>
+                        <div class="tab-content" id="tab-grabber" role="tabpanel">
+                            <pre><code id="code-grabber-py"></code></pre>
                         </div>
-                        <!-- readme 预览 -->
-                        <div class="tab-content readme-content" id="tab-readme">
+                        <div class="tab-content guide-content" id="tab-readme" role="tabpanel">
                             <div class="markdown-body">
-                                <h3>🚀 抢课程序运行指南</h3>
-                                <p>生成的项目包括两部分：<code>grabber.py</code>（核心运行引擎）与 <code>config.json</code>（包含登录凭证与抢课课程）。</p>
-                                
-                                <h4>1. 环境搭建</h4>
-                                <p>抢课脚本需要 Python 3.8+ 环境，并安装以下依赖：</p>
-                                <pre><code class="language-bash">pip install -r requirements.txt</code></pre>
-                                <p>或者手动安装核心依赖：</p>
-                                <pre><code class="language-bash">pip install requests ddddocr</code></pre>
-                                <blockquote>
-                                    <strong>注意：</strong><code>ddddocr</code> 库在安装时可能需要编译器环境，如果在 M1/M2 Mac 上，需要通过 Rosetta 终端运行，或者配置对应的 ARM 库支持。
-                                </blockquote>
-
-                                <h4>2. 配置文件配置</h4>
-                                <p>直接修改下载下来的 <code>config.json</code>，可以在其中更改密码、重试频率或课程任务，无需修改 Python 核心代码。</p>
-
-                                <h4>3. 启动运行</h4>
-                                <p>将 <code>grabber.py</code> 和 <code>config.json</code> 置于同一目录下，然后在终端中执行：</p>
-                                <pre><code class="language-bash">python grabber.py</code></pre>
-                                <p>程序会自动识别验证码进行登录，当登录失效或重试时会自动重试。成功登录后，所有配置的抢课任务将<b>在独立的子线程中并发执行</b>，直到所有课程抢课成功后，自动退出。</p>
+                                <h2>Run ZF-Grabber locally</h2>
+                                <p>下载包包含 <code>grabber.py</code>、<code>config.json</code>、依赖文件和使用说明。</p>
+                                <h3>1. 准备环境</h3>
+                                <p>安装 Python 3.10 或更高版本，然后执行：</p>
+                                <pre><code>pip install -r requirements.txt</code></pre>
+                                <h3>2. 检查配置</h3>
+                                <p>登录凭证只会写入本地下载的 <code>config.json</code>。请妥善保管，不要提交到公开仓库。</p>
+                                <h3>3. 启动</h3>
+                                <pre><code>python grabber.py</code></pre>
+                                <p>程序使用 Scrapling 保存登录会话，并通过 <code>asyncio</code> 并发执行课程任务。</p>
                             </div>
                         </div>
                     </div>
-                </div>
+                </article>
 
-                <!-- 打包下载 -->
-                <div class="download-action-box">
-                    <button type="button" class="btn btn-gradient btn-lg" id="btn-download-all">
-                        <i class="fa-solid fa-file-zipper"></i> 一键下载完整项目包 (ZIP)
+                <div class="download-panel">
+                    <div>
+                        <strong>Ready to run locally</strong>
+                        <span id="config-status">还需要填写必填配置</span>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-large" id="btn-download-all">
+                        <i class="fa-solid fa-file-zipper"></i> Download ZIP
                     </button>
                 </div>
-            </section>
-        </main>
+            </aside>
+        </div>
+    </main>
 
-        <!-- 脚注 -->
-        <footer class="app-footer">
-            <p>&copy; 2026 ZF-Grabber Project. 本工具仅供学术交流与技术分享，请勿用于商业用途或对教务系统进行恶意攻击。</p>
-        </footer>
-    </div>
+    <footer class="site-footer page-width">
+        <i class="fa-brands fa-github" aria-hidden="true"></i>
+        <span>ZF-Grabber · 仅供技术研究与合规使用</span>
+        <a href="https://github.com/tom613951/ZFGrabber/blob/master/LICENSE" target="_blank" rel="noreferrer">MIT License</a>
+    </footer>
 
-    <!-- JS dependencies for Zip generation -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
     <script src="app.js"></script>
 </body>

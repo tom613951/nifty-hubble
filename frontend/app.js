@@ -1,413 +1,10 @@
-// ==========================================================================
-// ZF-Grabber UI Logic (Vanilla JS, Glass Theme Interface)
-// ==========================================================================
+/* ZF-Grabber GitHub-style configuration generator */
+'use strict';
 
-// 静态嵌入的 Python 核心抢课代码
-const GRABBER_PYTHON_TEMPLATE = `# -*- coding: utf-8 -*-
-"""
-正方教务系统通用抢课脚本 (Universal Zhengfang JWGLXT Course Selector)
-支持类型: 通识课、体育课
-支持过滤: 课程号、老师名、上课时间、上课地点
-开源协议: MIT License
-"""
+const GRABBER_PYTHON_TEMPLATE = "# -*- coding: utf-8 -*-\n\"\"\"正方教务系统通用选课脚本（Scrapling 异步版）。\"\"\"\n\nimport asyncio\nimport json\nimport logging\nimport os\nimport re\nimport sys\nimport time\nfrom urllib.parse import urlsplit\n\nimport ddddocr\nfrom scrapling.fetchers import FetcherSession\n\n\nlogging.basicConfig(\n    level=logging.INFO,\n    format=\"[%(asctime)s] %(name)s: %(message)s\",\n    datefmt=\"%H:%M:%S\",\n)\nlogger = logging.getLogger(\"ZFGrabber\")\nscrapling_logger = logging.getLogger(\"scrapling\")\nscrapling_logger.setLevel(logging.WARNING)\nscrapling_logger.propagate = False\n\n\nDEFAULT_CONFIG = {\n    \"base_url\": \"\",\n    \"username\": \"\",\n    \"password\": \"\",\n    \"xkxnm\": \"\",\n    \"xkxqm\": \"12\",\n    \"retry_delay\": 1.0,\n    \"verify_ssl\": True,\n    \"impersonate\": \"chrome\",\n    \"tasks\": [],\n}\n\n\nclass ZhengfangGrabber:\n    \"\"\"使用 Scrapling 会话完成登录、解析和并发选课。\"\"\"\n\n    COURSE_TYPE_CODES = {\"tongshi\": \"10\", \"tiyu\": \"15\"}\n    LOGIN_PATH = \"/jwglxt/xtgl/login_slogin.html\"\n    COURSE_INDEX_PATH = \"/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html\"\n    COURSE_QUERY_PATH = \"/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html\"\n    COURSE_SELECT_PATH = \"/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html\"\n\n    def __init__(self, config):\n        self.config = {**DEFAULT_CONFIG, **config}\n        self.base_url = str(self.config[\"base_url\"]).rstrip(\"/\")\n        self.username = str(self.config[\"username\"])\n        self.password = str(self.config[\"password\"])\n        self.xkxnm = str(self.config[\"xkxnm\"])\n        self.xkxqm = str(self.config[\"xkxqm\"])\n        self.retry_delay = max(float(self.config.get(\"retry_delay\", 1.0)), 0.1)\n        self.verify_ssl = bool(self.config.get(\"verify_ssl\", True))\n        self.impersonate = str(self.config.get(\"impersonate\", \"chrome\"))\n        self.tasks = list(self.config.get(\"tasks\", []))\n        self.year = self.username[:4] if len(self.username) >= 4 else \"2024\"\n\n        self.session = None\n        self.controls = {}\n        self.ocr = ddddocr.DdddOcr(show_ad=False)\n        self.auth_lock = asyncio.Lock()\n        self.control_lock = asyncio.Lock()\n        self.state_lock = asyncio.Lock()\n        self.success_count = 0\n\n    def validate_config(self):\n        \"\"\"在发起网络请求前检查最基本的配置。\"\"\"\n        missing = [\n            key\n            for key in (\"base_url\", \"username\", \"password\", \"xkxnm\")\n            if not str(self.config.get(key, \"\")).strip()\n        ]\n        if missing:\n            raise ValueError(f\"配置项不能为空: {', '.join(missing)}\")\n\n        parsed = urlsplit(self.base_url)\n        if parsed.scheme not in {\"http\", \"https\"} or not parsed.netloc:\n            raise ValueError(\"base_url 必须是完整的 http:// 或 https:// 地址\")\n        if not self.tasks:\n            raise ValueError(\"tasks 中至少需要配置一门课程\")\n\n        for index, task in enumerate(self.tasks, start=1):\n            task_type = task.get(\"type\", \"tongshi\")\n            if task_type not in self.COURSE_TYPE_CODES:\n                raise ValueError(f\"第 {index} 个任务的 type 无效: {task_type}\")\n            if not str(task.get(\"kch_id\", \"\")).strip():\n                raise ValueError(f\"第 {index} 个任务缺少 kch_id\")\n\n    def url(self, path):\n        return f\"{self.base_url}{path}\"\n\n    def request_headers(self, referer=None):\n        \"\"\"由 Scrapling 生成浏览器头，仅补充正方系统需要的来源信息。\"\"\"\n        return {\n            \"Origin\": self.base_url,\n            \"Referer\": referer or self.url(self.LOGIN_PATH),\n        }\n\n    @staticmethod\n    def extract_csrf_token(page):\n        \"\"\"使用 Scrapling 选择器定位 token，并允许后续页面改版时自适应。\"\"\"\n        nodes = page.css(\"input#csrftoken\", auto_save=True)\n        if not nodes:\n            nodes = page.css(\"input#csrftoken\", adaptive=True)\n        if not nodes:\n            nodes = page.css('input[name=\"csrftoken\"]', auto_save=True)\n        return nodes[0].attrib.get(\"value\") if nodes else None\n\n    @staticmethod\n    def extract_course_controls(page):\n        \"\"\"从事件属性和脚本中提取 kklxdm -> xkkz_id 映射。\"\"\"\n        snippets = page.css('[onclick*=\"queryCourse\"]::attr(onclick)').getall()\n        snippets.extend(page.css(\"script::text\").getall())\n        source = \"\\n\".join(snippets)\n        pattern = re.compile(\n            r\"queryCourse\\(\\s*this\\s*,\\s*\\(\\s*['\\\"]([^'\\\"]+)['\\\"]\\s*,\"\n            r\"\\s*['\\\"]([^'\\\"]+)['\\\"]\\s*\\)\"\n        )\n        return {course_type: control_id for course_type, control_id in pattern.findall(source)}\n\n    @staticmethod\n    def class_matches(course, task):\n        teacher = str(task.get(\"teacher\", \"\"))\n        class_time = str(task.get(\"sksj\", \"\"))\n        location = str(task.get(\"jxdd\", \"\"))\n        teacher_value = str(course.get(\"jsxx\", \"\") or \"\")\n        time_value = str(course.get(\"sksj\", \"\") or \"\")\n        location_value = str(course.get(\"jxdd\", \"\") or \"\")\n        return (\n            (not teacher or teacher in teacher_value)\n            and (not class_time or class_time == time_value)\n            and (not location or location == location_value)\n        )\n\n    async def login(self):\n        \"\"\"在同一个 Scrapling 会话中完成验证码登录并保留 Cookie。\"\"\"\n        async with self.auth_lock:\n            logger.info(\"开始尝试登录正方教务系统…\")\n            while True:\n                try:\n                    login_url = self.url(self.LOGIN_PATH)\n                    page = await self.session.get(\n                        login_url,\n                        params={\"time\": int(time.time() * 1000)},\n                        headers=self.request_headers(),\n                    )\n                    csrftoken = self.extract_csrf_token(page)\n                    if not csrftoken:\n                        logger.warning(\"登录页未找到 csrftoken，稍后重试\")\n                        await asyncio.sleep(self.retry_delay)\n                        continue\n\n                    captcha = await self.session.get(\n                        self.url(\"/jwglxt/kaptcha\"),\n                        params={\"time\": int(time.time() * 1000)},\n                        headers=self.request_headers(login_url),\n                    )\n                    captcha_code = await asyncio.to_thread(\n                        self.ocr.classification, captcha.body\n                    )\n\n                    response = await self.session.post(\n                        login_url,\n                        params={\"time\": int(time.time() * 1000)},\n                        data={\n                            \"csrftoken\": csrftoken,\n                            \"language\": \"zh_CN\",\n                            \"yhm\": self.username,\n                            \"mm\": self.password,\n                            \"yzm\": captcha_code,\n                        },\n                        headers=self.request_headers(login_url),\n                        follow_redirects=False,\n                    )\n\n                    if response.status in {301, 302, 303, 307, 308}:\n                        logger.info(\"用户 %s 登录成功\", self.username)\n                        return\n\n                    logger.warning(\"登录失败或验证码错误，稍后重试\")\n                except asyncio.CancelledError:\n                    raise\n                except Exception as exc:\n                    logger.error(\"登录异常: %s，稍后重试\", exc)\n                await asyncio.sleep(self.retry_delay)\n\n    async def fetch_course_controls(self):\n        \"\"\"解析通识课和体育课的选课控制 ID。\"\"\"\n        async with self.control_lock:\n            logger.info(\"正在获取选课控制 ID…\")\n            while True:\n                try:\n                    referer = self.url(\n                        f\"/jwglxt/xtgl/index_initMenu.html?jsdm=&_t={int(time.time() * 1000)}\"\n                    )\n                    page = await self.session.get(\n                        self.url(self.COURSE_INDEX_PATH),\n                        params={\"gnmkdm\": \"N253512\", \"layout\": \"default\"},\n                        headers=self.request_headers(referer),\n                    )\n                    controls = self.extract_course_controls(page)\n                    if controls:\n                        self.controls = controls\n                        logger.info(\"选课控制解析完成: %s\", controls)\n                        return\n\n                    logger.warning(\"未找到选课控制 ID，可能未到选课时间或登录已过期\")\n                    await self.login()\n                except asyncio.CancelledError:\n                    raise\n                except Exception as exc:\n                    logger.error(\"解析选课控制 ID 异常: %s\", exc)\n                await asyncio.sleep(self.retry_delay)\n\n    async def query_classes(self, kklxdm, kch_id, xkkz_id):\n        try:\n            response = await self.session.post(\n                self.url(self.COURSE_QUERY_PATH),\n                params={\"gnmkdm\": \"N253512\"},\n                data={\n                    \"bklx_id\": \"0\",\n                    \"njdm_id\": self.year,\n                    \"xkxnm\": self.xkxnm,\n                    \"xkxqm\": self.xkxqm,\n                    \"kklxdm\": kklxdm,\n                    \"kch_id\": kch_id,\n                    \"xkkz_id\": xkkz_id,\n                },\n                headers=self.request_headers(self.url(self.COURSE_INDEX_PATH)),\n                timeout=5,\n            )\n            payload = response.json()\n            return payload if isinstance(payload, list) else None\n        except asyncio.CancelledError:\n            raise\n        except Exception as exc:\n            logger.debug(\"查询教学班异常: %s\", exc)\n            return None\n\n    async def select_class(self, jxb_ids, kch_id):\n        try:\n            response = await self.session.post(\n                self.url(self.COURSE_SELECT_PATH),\n                params={\"gnmkdm\": \"N253512\"},\n                data={\"jxb_ids\": jxb_ids, \"kch_id\": kch_id, \"qz\": 0},\n                headers=self.request_headers(self.url(self.COURSE_INDEX_PATH)),\n                timeout=5,\n            )\n            try:\n                payload = response.json()\n                if isinstance(payload, dict):\n                    return str(payload.get(\"flag\", \"\")) == \"1\", payload\n            except Exception:\n                pass\n            text = response.text or \"\"\n            return '\"flag\":\"1\"' in text.replace(\" \", \"\"), text\n        except asyncio.CancelledError:\n            raise\n        except Exception as exc:\n            logger.debug(\"提交选课请求异常: %s\", exc)\n            return False, \"\"\n\n    async def run_task(self, task, index):\n        task_type = task.get(\"type\", \"tongshi\")\n        kch_id = str(task[\"kch_id\"])\n        type_name = \"通识课\" if task_type == \"tongshi\" else \"体育课\"\n        display_name = f\"任务 {index} · {type_name} · {kch_id}\"\n        logger.info(\"[%s] 已启动\", display_name)\n\n        while True:\n            kklxdm = self.COURSE_TYPE_CODES[task_type]\n            xkkz_id = self.controls.get(kklxdm)\n            if not xkkz_id:\n                logger.warning(\"[%s] 未获取到控制 ID，重新解析\", display_name)\n                await self.fetch_course_controls()\n                await asyncio.sleep(self.retry_delay)\n                continue\n\n            classes = await self.query_classes(kklxdm, kch_id, xkkz_id)\n            if not classes:\n                await asyncio.sleep(self.retry_delay)\n                continue\n\n            target = next(\n                (course for course in classes if self.class_matches(course, task)),\n                None,\n            )\n            if not target:\n                logger.warning(\"[%s] 暂无符合过滤条件的教学班\", display_name)\n                await asyncio.sleep(self.retry_delay)\n                continue\n\n            jxb_ids = target.get(\"do_jxb_id\")\n            if not jxb_ids:\n                logger.warning(\"[%s] 教学班缺少 do_jxb_id\", display_name)\n                await asyncio.sleep(self.retry_delay)\n                continue\n\n            success, result = await self.select_class(jxb_ids, kch_id)\n            logger.info(\"[%s] 选课返回: %s\", display_name, result)\n            if success:\n                logger.info(\n                    \"[%s] 选课成功！教师: %s，时间: %s，地点: %s\",\n                    display_name,\n                    target.get(\"jsxx\", \"\"),\n                    target.get(\"sksj\", \"\"),\n                    target.get(\"jxdd\", \"\"),\n                )\n                async with self.state_lock:\n                    self.success_count += 1\n                return\n\n            await asyncio.sleep(self.retry_delay)\n\n    async def start(self):\n        self.validate_config()\n        async with FetcherSession(\n            impersonate=self.impersonate,\n            stealthy_headers=True,\n            verify=self.verify_ssl,\n            follow_redirects=True,\n            timeout=10,\n            retries=2,\n            retry_delay=self.retry_delay,\n            selector_config={\"adaptive\": True},\n        ) as session:\n            self.session = session\n            await self.login()\n            await self.fetch_course_controls()\n\n            logger.info(\"异步并发任务开始，任务总数: %s\", len(self.tasks))\n            await asyncio.gather(\n                *(\n                    self.run_task(task, index)\n                    for index, task in enumerate(self.tasks, start=1)\n                )\n            )\n            logger.info(\n                \"任务执行结束。成功数量: %s/%s\",\n                self.success_count,\n                len(self.tasks),\n            )\n        self.session = None\n\n\ndef load_config(config_path):\n    if not os.path.exists(config_path):\n        with open(config_path, \"w\", encoding=\"utf-8\") as file:\n            json.dump(DEFAULT_CONFIG, file, indent=4, ensure_ascii=False)\n        raise FileNotFoundError(f\"已生成默认配置，请填写后重试: {config_path}\")\n\n    with open(config_path, \"r\", encoding=\"utf-8\") as file:\n        return json.load(file)\n\n\ndef main():\n    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"config.json\")\n    try:\n        config = load_config(config_path)\n        logger.info(\"已加载配置文件: %s\", config_path)\n        asyncio.run(ZhengfangGrabber(config).start())\n    except KeyboardInterrupt:\n        logger.info(\"用户已停止任务\")\n    except Exception as exc:\n        logger.error(\"程序退出: %s\", exc)\n        return 1\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())";
+const README_MARKDOWN_TEMPLATE = "# ZF-Grabber（Scrapling 异步版）\n\n这是由 ZF-Grabber 配置生成器导出的本地运行包。\n\n## 环境要求\n\n- Python 3.10+\n- 可访问目标教务系统的网络\n- 请确认使用行为符合学校规定\n\n## 安装\n\n```bash\npip install -r requirements.txt\n```\n\n## 配置\n\n检查同目录的 `config.json`：\n\n- `base_url`：只填写协议和域名，不包含 `/jwglxt`\n- `xkxnm` / `xkxqm`：学年和学期代码\n- `retry_delay`：请求失败后的等待秒数\n- `verify_ssl`：建议保持 `true`\n- `impersonate`：Scrapling 使用的浏览器 TLS 指纹\n- `tasks`：要并发处理的课程\n\n> `config.json` 包含登录凭证。请仅保存在可信设备上，不要提交到公开仓库。\n\n## 运行\n\n```bash\npython grabber.py\n```\n\n脚本使用 Scrapling `FetcherSession` 保持 Cookie 和连接池，通过 `asyncio` 并发执行课程任务，并使用 ddddocr 在本地识别普通图片验证码。\n\n## 兼容性\n\n默认登录与选课接口源于山东农业大学旧版正方教务系统。其他学校若使用滑块、短信验证、前端 RSA/AES 加密或定制接口，需要按实际系统适配。\n\n本项目仅供技术研究与合规使用。\n";
+const REQUIREMENTS_TEXT = "scrapling[fetchers]>=0.4.6\nddddocr>=1.4.7\n";
 
-import os
-import re
-import sys
-import time
-import json
-import logging
-import threading
-from concurrent.futures import ThreadPoolExecutor
-import requests
-import ddddocr
-
-# 配置日志输出
-logging.basicConfig(
-    level=logging.INFO,
-    format='[%(asctime)s] %(threadName)s: %(message)s',
-    datefmt='%H:%M:%S'
-)
-logger = logging.getLogger("Grabber")
-
-# 默认配置（如果不存在 config.json，将使用此默认值）
-DEFAULT_CONFIG = {
-    "base_url": "",
-    "username": "",
-    "password": "",
-    "xkxnm": "",
-    "xkxqm": "12",
-    "retry_delay": 1.0,
-    "tasks": []
-}
-
-# 请求头
-HEADERS = {
-    "Host": "",
-    "Origin": "",
-    "Referer": "",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-}
-
-class ZhengfangGrabber:
-    def __init__(self, config):
-        self.config = config
-        self.base_url = config["base_url"].rstrip('/')
-        self.username = config["username"]
-        self.password = config["password"]
-        self.xkxnm = config["xkxnm"]
-        self.xkxqm = config["xkxqm"]
-        self.retry_delay = config.get("retry_delay", 1.0)
-        self.tasks = config.get("tasks", [])
-        
-        # 年级代码 (njdm_id) 取学号前4位
-        self.year = self.username[:4] if len(self.username) >= 4 else "2024"
-        
-        # 填充请求头域名和来源
-        domain = self.base_url.split("//")[-1].split("/")[0]
-        HEADERS["Host"] = domain
-        HEADERS["Origin"] = self.base_url
-        HEADERS["Referer"] = f"{self.base_url}/jwglxt/xtgl/login_slogin.html"
-        
-        self.session = None
-        self.cookies = {}
-        self.params_tongshi = None # (kklxdm, xkkz_id)
-        self.params_tiyu = None    # (kklxdm, xkkz_id)
-        
-        self.ocr = ddddocr.DdddOcr(show_ad=False)
-        self.lock = threading.Lock()
-        self.success_count = 0
-        
-    def login(self):
-        """登录流程"""
-        logger.info("开始尝试登录正方教务系统...")
-        while True:
-            self.session = requests.Session()
-            try:
-                # 1. 获取登录页面和 csrftoken
-                login_url = f"{self.base_url}/jwglxt/xtgl/login_slogin.html"
-                r1 = self.session.get(
-                    login_url,
-                    params={"time": int(time.time() * 1000)},
-                    headers=HEADERS,
-                    verify=False,
-                    timeout=10
-                )
-                
-                # 正则匹配 csrftoken
-                token_match = re.search(
-                    r'<input\\s+type="hidden"\\s+id="csrftoken"\\s+name="csrftoken"\\s+value="([^"]*)"',
-                    r1.text
-                )
-                if not token_match:
-                    logger.warning("未能在登录页面中找到 csrftoken，正在重试...")
-                    time.sleep(self.retry_delay)
-                    continue
-                csrftoken = token_match.group(1)
-                
-                # 2. 获取并识别验证码
-                kaptcha_url = f"{self.base_url}/jwglxt/kaptcha"
-                captcha_data = self.session.get(
-                    kaptcha_url,
-                    params={"time": int(time.time() * 1000)},
-                    headers=HEADERS,
-                    verify=False,
-                    timeout=10
-                ).content
-                
-                captcha_code = self.ocr.classification(captcha_data)
-                
-                # 3. 提交登录
-                post_data = {
-                    "csrftoken": csrftoken,
-                    "language": "zh_CN",
-                    "yhm": self.username,
-                    "mm": self.password,
-                    "yzm": captcha_code,
-                }
-                
-                r2 = self.session.post(
-                    login_url,
-                    headers=HEADERS,
-                    params={"time": int(time.time() * 1000)},
-                    data=post_data,
-                    allow_redirects=False,
-                    verify=False,
-                    timeout=10
-                )
-                
-                if r2.status_code == 302:
-                    self.cookies = r2.cookies.get_dict()
-                    logger.info(f"用户 {self.username} 登录成功！")
-                    break
-                else:
-                    logger.warning("登录失败，正在重试...")
-                    time.sleep(self.retry_delay)
-                    
-            except Exception as e:
-                logger.error(f"登录异常: {e}，正在重试...")
-                time.sleep(self.retry_delay)
-
-    def fetch_course_controls(self):
-        """解析通识课和体育课的控制ID (xkkz_id)"""
-        logger.info("正在获取选课控制ID...")
-        while True:
-            try:
-                index_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html"
-                ref_time = int(time.time() * 1000)
-                
-                headers = HEADERS.copy()
-                headers["Referer"] = f"{self.base_url}/jwglxt/xtgl/index_initMenu.html?jsdm=&_t={ref_time}"
-                
-                response = self.session.get(
-                    index_url,
-                    headers=headers,
-                    cookies=self.cookies,
-                    params={"gnmkdm": "N253512", "layout": "default"},
-                    verify=False,
-                    timeout=10
-                )
-                
-                html = response.text
-                
-                # 匹配 queryCourse(this,('kklxdm','xkkz_id'),'','')
-                matches = re.findall(r"queryCourse\\(this,\\s*\\('([^']+)','([^']+)'\\)", html)
-                if not matches:
-                    logger.warning("未能在选课首页找到控制 ID，可能是未到选课时间，或登录已过期，正在重新登录...")
-                    self.login()
-                    time.sleep(self.retry_delay)
-                    continue
-                
-                temp_tongshi = None
-                temp_tiyu = None
-                
-                for kklxdm, xkkz_id in matches:
-                    if kklxdm == "10":
-                        temp_tongshi = (kklxdm, xkkz_id)
-                    elif kklxdm == "15":
-                        temp_tiyu = (kklxdm, xkkz_id)
-                
-                with self.lock:
-                    self.params_tongshi = temp_tongshi
-                    self.params_tiyu = temp_tiyu
-                    
-                logger.info(f"选课控制解析完毕 - 通识: {self.params_tongshi}, 体育: {self.params_tiyu}")
-                break
-                
-            except Exception as e:
-                logger.error(f"解析控制ID异常: {e}，正在重试...")
-                time.sleep(self.retry_delay)
-
-    def query_classes(self, kklxdm, kch_id, xkkz_id):
-        """查询教学班"""
-        query_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
-        data = {
-            "bklx_id": "0",
-            "njdm_id": self.year,
-            "xkxnm": self.xkxnm,
-            "xkxqm": self.xkxqm,
-            "kklxdm": kklxdm,
-            "kch_id": kch_id,
-            "xkkz_id": xkkz_id,
-        }
-        params = {"gnmkdm": "N253512"}
-        try:
-            r = self.session.post(
-                query_url,
-                headers=HEADERS,
-                cookies=self.cookies,
-                params=params,
-                data=data,
-                verify=False,
-                timeout=5
-            )
-            return r.json()
-        except Exception as e:
-            logger.debug(f"查询教学班异常: {e}")
-            return None
-
-    def select_class(self, jxb_ids, kch_id):
-        """选课提交"""
-        select_url = f"{self.base_url}/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html"
-        data = {
-            "jxb_ids": jxb_ids,
-            "kch_id": kch_id,
-            "qz": 0,
-        }
-        params = {"gnmkdm": "N253512"}
-        try:
-            r = self.session.post(
-                select_url,
-                headers=HEADERS,
-                cookies=self.cookies,
-                params=params,
-                data=data,
-                verify=False,
-                timeout=5
-            )
-            return r.text
-        except Exception as e:
-            logger.debug(f"提交选课请求异常: {e}")
-            return ""
-
-    def run_task(self, task):
-        """抢课任务执行逻辑"""
-        task_type = task.get("type", "tongshi") # tongshi 或 tiyu
-        kch_id = task["kch_id"]
-        teacher = task.get("teacher", "")
-        sksj = task.get("sksj", "")
-        jxdd = task.get("jxdd", "")
-        
-        display_name = f"{'通识课' if task_type == 'tongshi' else '体育课'} - {kch_id}"
-        logger.info(f"【{display_name}】抢课任务已启动...")
-        
-        while True:
-            # 1. 查找对应的分类控制参数
-            if task_type == "tongshi":
-                ctrl = self.params_tongshi
-            else:
-                ctrl = self.params_tiyu
-                
-            if not ctrl:
-                logger.warning(f"【{display_name}】未获取到类别【{task_type}】的控制ID，正在重新拉取...")
-                self.fetch_course_controls()
-                time.sleep(self.retry_delay)
-                continue
-                
-            kklxdm, xkkz_id = ctrl
-            
-            # 2. 查询该课程下的教学班列表
-            classes = self.query_classes(kklxdm, kch_id, xkkz_id)
-            if not classes:
-                time.sleep(self.retry_delay)
-                continue
-                
-            # 3. 匹配教师、时间、上课地点
-            target_class = None
-            for cl in classes:
-                jsxx = cl.get("jsxx", "") or ""
-                sksj_val = cl.get("sksj", "") or ""
-                jxdd_val = cl.get("jxdd", "") or ""
-                
-                # 教师名过滤：包含匹配
-                teacher_match = (not teacher) or (teacher in jsxx)
-                # 时间过滤：相等匹配
-                sksj_match = (not sksj) or (sksj_val == sksj)
-                # 地点过滤：相等匹配
-                jxdd_match = (not jxdd) or (jxdd_val == jxdd)
-                
-                if teacher_match and sksj_match and jxdd_match:
-                    target_class = cl
-                    break
-                    
-            if not target_class:
-                logger.warning(f"【{display_name}】没有匹配到符合条件的教学班 (教师: '{teacher}', 时间: '{sksj}', 地点: '{jxdd}')")
-                time.sleep(self.retry_delay)
-                continue
-                
-            jxb_ids = target_class.get("do_jxb_id")
-            if not jxb_ids:
-                logger.warning(f"【{display_name}】该教学班没有可用的 do_jxb_id")
-                time.sleep(self.retry_delay)
-                continue
-                
-            # 4. 发送选课请求
-            res = self.select_class(jxb_ids, kch_id)
-            logger.info(f"【{display_name}】选课返回: {res}")
-            
-            if '"flag":"1"' in res:
-                logger.info(f"🎉【{display_name}】抢课成功！教师: {target_class.get('jsxx')}, 时间: {target_class.get('sksj')}, 地点: {target_class.get('jxdd')}")
-                with self.lock:
-                    self.success_count += 1
-                break
-            else:
-                time.sleep(self.retry_delay)
-
-    def start(self):
-        """启动"""
-        self.login()
-        self.fetch_course_controls()
-        
-        logger.info(f"并发抢课任务开始，任务总数: {len(self.tasks)}")
-        with ThreadPoolExecutor(max_workers=len(self.tasks), thread_name_prefix="GrabTask") as executor:
-            executor.map(self.run_task, self.tasks)
-            
-        logger.info(f"抢课执行结束。成功抢到数量: {self.success_count}/{len(self.tasks)}")
-
-def main():
-    config = DEFAULT_CONFIG
-    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-    
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-            logger.info(f"已加载配置文件: {config_path}")
-        except Exception as e:
-            logger.error(f"读取 {config_path} 失败: {e}，将使用默认配置。")
-    else:
-        logger.warning(f"配置文件不存在，将生成默认配置文件: {config_path}")
-        try:
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"生成默认配置文件失败: {e}")
-            
-    grabber = ZhengfangGrabber(config)
-    grabber.start()
-
-if __name__ == "__main__":
-    main()
-`;
-
-const README_MARKDOWN_TEMPLATE = `# Zhengfang Course Grabber (正方教务抢课通用脚本)
-
-> **📌 历史版本与兼容性说明：**
-> 本项目主要针对 **山东农业大学 (SDAU) 之前的老正方教务系统** 进行了开发与适配（该校目前已经更换升级教务系统，本代码对新系统不再适用）。
-> 由于全国各高校的正方教务系统二次开发配置、登录验证方式（例如滑块拼图校验、双因素短信验证）以及密码参数前端加密算法存在很大差异，若在其他高校使用此脚本，通常需要根据实际接口对 \`grabber.py\` 中的 \`login\` 部分进行定制开发与修改（SDAU 旧版教务系统仅需要普通的图形验证码登录，脚本中内置了 \`ddddocr\` 本地自动识别）。
-
-一个简单、高度并发、配置化的正方教务系统选课/抢课 Python 脚本。支持多线程并发、自动处理登录图形验证码、教务选课参数动态解析。
-
-## ✨ 特性
-
-- **分类支持**：内置通识课（类别10）与体育课（类别15）解析分支。
-- **高精度过滤**：支持指定课程号、教师姓名（包含匹配）、上课时间（相等匹配）、上课地点（相等匹配）。
-- **全自动图形验证码识别**：结合 \`ddddocr\` 无需第三方付费验证码 API 即可在本地高效识别。
-- **动态选课控制解析**：脚本会自动抓取页面导航标签，自适应分析当前选课活动的控制符，不需要手动硬编码 \`xkkz_id\`。
-- **并发多线程抢课**：使用 \`ThreadPoolExecutor\` 对所有添加的课程进行并行独立请求，极大提高高并发选课几率。
-
-## 📦 项目结构
-
-\`\`\`
-├── grabber.py         # 抢课核心逻辑 (Python)
-├── config.json         # 配置文件 (存储个人信息与抢课表)
-└── requirements.txt    # 依赖声明文件
-\`\`\`
-
-## 🛠️ 环境准备
-
-建议安装 Python 3.8+ 版本。
-
-安装依赖项：
-\`\`\`bash
-pip install -r requirements.txt
-\`\`\`
-
-## 🚀 快速启动
-
-1. 在抢课页面使用本项目提供的 UI 界面配置好学号密码与抢课信息。
-2. 点击 **“下载项目”** 或是拷贝相应的文件内容到本地同一个文件夹内。
-3. 在本地开启终端，执行以下命令开始抢课：
-   \`\`\`bash
-   python grabber.py
-   \`\`\`
-`;
-
-const REQUIREMENTS_TEXT = `requests>=2.25.0
-ddddocr>=1.4.7
-`;
-
-// 初始化 DOM 元素引用
 const elements = {
     inputBaseUrl: document.getElementById('input-base-url'),
     inputUsername: document.getElementById('input-username'),
@@ -415,9 +12,14 @@ const elements = {
     inputXkxnm: document.getElementById('input-xkxnm'),
     inputXkxqm: document.getElementById('input-xkxqm'),
     inputRetryDelay: document.getElementById('input-retry-delay'),
+    inputVerifySsl: document.getElementById('input-verify-ssl'),
+    inputImpersonate: document.getElementById('input-impersonate'),
     tasksContainer: document.getElementById('tasks-container'),
     emptyState: document.getElementById('empty-state'),
+    taskCount: document.getElementById('task-count'),
+    configStatus: document.getElementById('config-status'),
     btnAddTask: document.getElementById('btn-add-task'),
+    btnAddFirstTask: document.getElementById('btn-add-first-task'),
     btnCopyCode: document.getElementById('btn-copy-code'),
     btnDownloadFile: document.getElementById('btn-download-file'),
     btnDownloadAll: document.getElementById('btn-download-all'),
@@ -428,210 +30,145 @@ const elements = {
     tabBtnReadme: document.getElementById('tab-btn-readme')
 };
 
-// 任务数据状态
 let tasks = [];
-
-// 当前活动 Tab 标识
 let activeTab = 'tab-config';
 
-// 初始化函数
 function init() {
     registerEvents();
     renderTasks();
     updateCodePreviews();
 }
 
-// 注册各种交互事件
 function registerEvents() {
-    // 监听全局输入框的输入变化
-    const configInputs = [
+    [
         elements.inputBaseUrl,
         elements.inputUsername,
         elements.inputPassword,
         elements.inputXkxnm,
         elements.inputXkxqm,
-        elements.inputRetryDelay
-    ];
-    configInputs.forEach(input => {
-        input.addEventListener('input', () => {
-            updateCodePreviews();
+        elements.inputRetryDelay,
+        elements.inputVerifySsl,
+        elements.inputImpersonate
+    ].forEach(function (input) {
+        input.addEventListener('input', updateCodePreviews);
+        input.addEventListener('change', updateCodePreviews);
+    });
+
+    elements.btnAddTask.addEventListener('click', addTask);
+    elements.btnAddFirstTask.addEventListener('click', addTask);
+
+    [elements.tabBtnConfig, elements.tabBtnGrabber, elements.tabBtnReadme].forEach(function (button) {
+        button.addEventListener('click', function () {
+            switchTab(button.dataset.tab);
         });
     });
 
-    // 添加任务按钮
-    elements.btnAddTask.addEventListener('click', () => {
-        addTask();
+    elements.btnCopyCode.addEventListener('click', async function () {
+        const text = activeTab === 'tab-config'
+            ? elements.codeConfigJson.textContent
+            : GRABBER_PYTHON_TEMPLATE;
+        try {
+            await copyText(text);
+            flashIconButton(elements.btnCopyCode, 'fa-check');
+        } catch (error) {
+            window.alert('复制失败，请在预览区手动选择并复制。');
+        }
     });
 
-    // Tab 切换逻辑
-    const tabButtons = [elements.tabBtnConfig, elements.tabBtnGrabber, elements.tabBtnReadme];
-    tabButtons.forEach(btn => {
-        btn.addEventListener('click', (e) => {
-            tabButtons.forEach(b => b.classList.remove('active'));
-            document.querySelectorAll('.tab-content').forEach(tc => tc.classList.remove('active'));
-            
-            const selectedTab = btn.getAttribute('data-tab');
-            btn.classList.add('active');
-            document.getElementById(selectedTab).classList.add('active');
-            
-            activeTab = selectedTab;
-            
-            // 如果切到运行指南，隐藏复制和单独下载按钮以简化操作
-            if (activeTab === 'tab-readme') {
-                elements.btnCopyCode.style.display = 'none';
-                elements.btnDownloadFile.style.display = 'none';
-            } else {
-                elements.btnCopyCode.style.display = 'inline-flex';
-                elements.btnDownloadFile.style.display = 'inline-flex';
-            }
-        });
-    });
-
-    // 复制当前预览的代码
-    elements.btnCopyCode.addEventListener('click', () => {
-        let codeText = '';
+    elements.btnDownloadFile.addEventListener('click', function () {
         if (activeTab === 'tab-config') {
-            codeText = elements.codeConfigJson.innerText;
-        } else if (activeTab === 'tab-grabber') {
-            codeText = elements.codeGrabberPy.innerText;
-        }
-        
-        navigator.clipboard.writeText(codeText).then(() => {
-            const originalText = elements.btnCopyCode.innerHTML;
-            elements.btnCopyCode.innerHTML = `<i class="fa-solid fa-check"></i> 已复制!`;
-            elements.btnCopyCode.style.borderColor = 'var(--success)';
-            elements.btnCopyCode.style.color = 'var(--success)';
-            
-            setTimeout(() => {
-                elements.btnCopyCode.innerHTML = originalText;
-                elements.btnCopyCode.style.borderColor = '';
-                elements.btnCopyCode.style.color = '';
-            }, 2000);
-        }).catch(err => {
-            alert('复制失败，请手动选取代码进行复制。');
-        });
-    });
-
-    // 下载当前预览的单个文件
-    elements.btnDownloadFile.addEventListener('click', () => {
-        let content = '';
-        let filename = '';
-        if (activeTab === 'tab-config') {
-            content = elements.codeConfigJson.innerText;
-            filename = 'config.json';
-        } else if (activeTab === 'tab-grabber') {
-            content = GRABBER_PYTHON_TEMPLATE;
-            filename = 'grabber.py';
-        }
-        if (content && filename) {
-            downloadBlob(content, filename, 'text/plain');
+            downloadBlob(JSON.stringify(buildConfig(), null, 4), 'config.json', 'application/json');
+        } else {
+            downloadBlob(GRABBER_PYTHON_TEMPLATE, 'grabber.py', 'text/x-python');
         }
     });
 
-    // 一键打包下载全部
-    elements.btnDownloadAll.addEventListener('click', () => {
-        generateZip();
-    });
+    elements.btnDownloadAll.addEventListener('click', generateZip);
 }
 
-// 渲染任务卡片列表
+function switchTab(tabId) {
+    activeTab = tabId;
+    document.querySelectorAll('.tab-content').forEach(function (panel) {
+        panel.classList.toggle('active', panel.id === tabId);
+    });
+    document.querySelectorAll('.tab-btn').forEach(function (button) {
+        const selected = button.dataset.tab === tabId;
+        button.classList.toggle('active', selected);
+        button.setAttribute('aria-selected', String(selected));
+    });
+    const showFileActions = tabId !== 'tab-readme';
+    elements.btnCopyCode.hidden = !showFileActions;
+    elements.btnDownloadFile.hidden = !showFileActions;
+}
+
+function escapeAttribute(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
 function renderTasks() {
     elements.tasksContainer.innerHTML = '';
-    
-    if (tasks.length === 0) {
-        elements.emptyState.style.display = 'flex';
-    } else {
-        elements.emptyState.style.display = 'none';
-        
-        tasks.forEach((task, index) => {
-            const taskEl = document.createElement('div');
-            taskEl.className = 'task-item';
-            taskEl.dataset.id = task.id;
-            
-            taskEl.innerHTML = `
-                <div class="task-item-header">
-                    <span class="task-title"><i class="fa-solid fa-graduation-cap"></i> 课程 #${index + 1}</span>
-                    <button type="button" class="btn-remove-task" onclick="removeTask('${task.id}')" title="删除该课程">
-                        <i class="fa-solid fa-trash-can"></i> 删除
-                    </button>
-                </div>
-                
-                <!-- 行1：课程类别 (Type) -->
-                <div class="task-row">
-                    <div class="form-group no-margin">
-                        <div class="input-wrapper">
-                            <i class="fa-solid fa-tags input-icon"></i>
-                            <select class="task-type">
-                                <option value="tongshi" ${task.type === 'tongshi' ? 'selected' : ''}>通识课 (10)</option>
-                                <option value="tiyu" ${task.type === 'tiyu' ? 'selected' : ''}>体育课 (15)</option>
-                            </select>
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- 行2：课程号 (kch_id) -->
-                <div class="task-row">
-                    <div class="form-group no-margin">
-                        <div class="input-wrapper">
-                            <i class="fa-solid fa-fingerprint input-icon"></i>
-                            <input type="text" class="task-kch-id" placeholder="课程号 kch_id (如 XT108010)" value="${task.kch_id}">
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- 分割线与过滤规则提示 -->
-                <div class="filter-divider">
-                    <span>过滤规则 (可选)</span>
-                </div>
-                
-                <!-- 行3：老师名 (teacher) + 上课时间 (sksj) -->
-                <div class="task-row task-row-2col">
-                    <div class="form-group no-margin">
-                        <div class="input-wrapper">
-                            <i class="fa-solid fa-chalkboard-user input-icon"></i>
-                            <input type="text" class="task-teacher" placeholder="教师 (如 董航)" value="${task.teacher || ''}">
-                        </div>
-                    </div>
-                    <div class="form-group no-margin">
-                        <div class="input-wrapper">
-                            <i class="fa-solid fa-calendar-day input-icon"></i>
-                            <input type="text" class="task-sksj" placeholder="上课时间 (如 星期三第5-6节)" value="${task.sksj || ''}">
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- 行4：上课地点 (jxdd) -->
-                <div class="task-row">
-                    <div class="form-group no-margin">
-                        <div class="input-wrapper">
-                            <i class="fa-solid fa-location-dot input-icon"></i>
-                            <input type="text" class="task-jxdd" placeholder="上课地点 (如 5N101&lt;br/&gt;5N101)" value="${task.jxdd || ''}">
-                        </div>
-                    </div>
-                </div>
-            `;
-            
-            // 绑定事件，实时监听内容变化更新 JSON 预览
-            const inputs = taskEl.querySelectorAll('input, select');
-            inputs.forEach(input => {
-                input.addEventListener('input', () => {
-                    saveTasksState();
-                    updateCodePreviews();
-                });
-            });
-            
-            elements.tasksContainer.appendChild(taskEl);
+    elements.emptyState.style.display = tasks.length === 0 ? 'flex' : 'none';
+    elements.taskCount.textContent = String(tasks.length);
+
+    tasks.forEach(function (task, index) {
+        const taskElement = document.createElement('div');
+        taskElement.className = 'task-item';
+        taskElement.dataset.id = task.id;
+        const prefix = 'course-' + task.id;
+
+        taskElement.innerHTML = [
+            '<div class="task-item-header">',
+                '<span class="task-title"><i class="fa-solid fa-circle-check"></i> Course target #' + (index + 1) + '</span>',
+                '<button type="button" class="btn-remove-task" aria-label="删除课程 ' + (index + 1) + '"><i class="fa-regular fa-trash-can"></i> Remove</button>',
+            '</div>',
+            '<div class="task-fields">',
+                '<div class="form-group">',
+                    '<label for="' + prefix + '-type">课程类别</label>',
+                    '<select class="task-type" id="' + prefix + '-type">',
+                        '<option value="tongshi"' + (task.type === 'tongshi' ? ' selected' : '') + '>通识课 (10)</option>',
+                        '<option value="tiyu"' + (task.type === 'tiyu' ? ' selected' : '') + '>体育课 (15)</option>',
+                    '</select>',
+                '</div>',
+                '<div class="form-group">',
+                    '<label for="' + prefix + '-id">课程 ID <span class="required">*</span></label>',
+                    '<input type="text" class="task-kch-id" id="' + prefix + '-id" placeholder="例如 XT108010" value="' + escapeAttribute(task.kch_id) + '">',
+                '</div>',
+                '<div class="filter-divider">Optional filters</div>',
+                '<div class="form-group">',
+                    '<label for="' + prefix + '-teacher">教师</label>',
+                    '<input type="text" class="task-teacher" id="' + prefix + '-teacher" placeholder="包含匹配" value="' + escapeAttribute(task.teacher) + '">',
+                '</div>',
+                '<div class="form-group">',
+                    '<label for="' + prefix + '-time">上课时间</label>',
+                    '<input type="text" class="task-sksj" id="' + prefix + '-time" placeholder="完整时间字符串" value="' + escapeAttribute(task.sksj) + '">',
+                '</div>',
+                '<div class="form-group span-2">',
+                    '<label for="' + prefix + '-location">上课地点</label>',
+                    '<input type="text" class="task-jxdd" id="' + prefix + '-location" placeholder="完整地点字符串" value="' + escapeAttribute(task.jxdd) + '">',
+                '</div>',
+            '</div>'
+        ].join('');
+
+        taskElement.querySelector('.btn-remove-task').addEventListener('click', function () {
+            removeTask(task.id);
         });
-    }
-    
+        taskElement.querySelectorAll('input, select').forEach(function (input) {
+            input.addEventListener('input', syncTasksFromDom);
+            input.addEventListener('change', syncTasksFromDom);
+        });
+        elements.tasksContainer.appendChild(taskElement);
+    });
+
     updateCodePreviews();
 }
 
-// 添加一个新任务
 function addTask() {
-    const newId = 'task_' + Date.now() + '_' + (tasks.length + 1);
     tasks.push({
-        id: newId,
+        id: 'task_' + Date.now() + '_' + (tasks.length + 1),
         type: 'tongshi',
         kch_id: '',
         teacher: '',
@@ -639,117 +176,175 @@ function addTask() {
         jxdd: ''
     });
     renderTasks();
+    const latest = elements.tasksContainer.lastElementChild;
+    if (latest) {
+        latest.querySelector('.task-kch-id').focus();
+    }
 }
 
-// 删除一个任务
-window.removeTask = function(taskId) {
-    tasks = tasks.filter(t => t.id !== taskId);
+function removeTask(taskId) {
+    saveTasksState();
+    tasks = tasks.filter(function (task) {
+        return task.id !== taskId;
+    });
     renderTasks();
-};
+}
 
-// 从 DOM 表单中同步任务数组状态
+function syncTasksFromDom() {
+    saveTasksState();
+    updateCodePreviews();
+}
+
 function saveTasksState() {
-    const taskElements = elements.tasksContainer.querySelectorAll('.task-item');
-    tasks = Array.from(taskElements).map(el => {
+    tasks = Array.from(elements.tasksContainer.querySelectorAll('.task-item')).map(function (item) {
         return {
-            id: el.dataset.id,
-            type: el.querySelector('.task-type').value,
-            kch_id: el.querySelector('.task-kch-id').value,
-            teacher: el.querySelector('.task-teacher').value,
-            sksj: el.querySelector('.task-sksj').value,
-            jxdd: el.querySelector('.task-jxdd').value
+            id: item.dataset.id,
+            type: item.querySelector('.task-type').value,
+            kch_id: item.querySelector('.task-kch-id').value,
+            teacher: item.querySelector('.task-teacher').value,
+            sksj: item.querySelector('.task-sksj').value,
+            jxdd: item.querySelector('.task-jxdd').value
         };
     });
 }
 
-// 构建导出的 JSON 配置文件内容
-function buildConfigJson() {
+function buildConfig() {
     return {
-        base_url: elements.inputBaseUrl.value || "",
-        username: elements.inputUsername.value || "",
-        password: elements.inputPassword.value || "",
-        xkxnm: elements.inputXkxnm.value || "",
-        xkxqm: elements.inputXkxqm.value || "12",
-        retry_delay: parseFloat(elements.inputRetryDelay.value) || 1.0,
-        tasks: tasks.map(t => {
+        base_url: elements.inputBaseUrl.value.trim().replace(/\/+$/, ''),
+        username: elements.inputUsername.value.trim(),
+        password: elements.inputPassword.value,
+        xkxnm: elements.inputXkxnm.value.trim(),
+        xkxqm: elements.inputXkxqm.value || '12',
+        retry_delay: Math.max(parseFloat(elements.inputRetryDelay.value) || 1.0, 0.1),
+        verify_ssl: elements.inputVerifySsl.checked,
+        impersonate: elements.inputImpersonate.value || 'chrome',
+        tasks: tasks.map(function (task) {
             return {
-                type: t.type,
-                kch_id: t.kch_id,
-                teacher: t.teacher,
-                sksj: t.sksj,
-                jxdd: t.jxdd
+                type: task.type,
+                kch_id: task.kch_id.trim(),
+                teacher: task.teacher.trim(),
+                sksj: task.sksj.trim(),
+                jxdd: task.jxdd.trim()
             };
         })
     };
 }
 
-// 刷新右侧的代码预览区
-function updateCodePreviews() {
-    // 渲染 JSON
-    const configObj = buildConfigJson();
-    elements.codeConfigJson.textContent = JSON.stringify(configObj, null, 4);
-    
-    // 渲染 Python (静态展示)
-    elements.codeGrabberPy.textContent = GRABBER_PYTHON_TEMPLATE;
+function validateConfig() {
+    const config = buildConfig();
+    const errors = [];
+    let urlValid = false;
+
+    try {
+        const parsed = new URL(config.base_url);
+        urlValid = (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            Boolean(parsed.host) &&
+            !parsed.pathname.replace(/\/+$/, '').endsWith('/jwglxt');
+    } catch (error) {
+        urlValid = false;
+    }
+
+    if (!urlValid) errors.push('请输入不含 /jwglxt 的完整教务系统地址');
+    if (!config.username) errors.push('请填写学号或用户名');
+    if (!config.password) errors.push('请填写密码');
+    if (!config.xkxnm) errors.push('请填写学年');
+    if (config.tasks.length === 0) errors.push('请至少添加一门课程');
+    if (config.tasks.some(function (task) { return !task.kch_id; })) {
+        errors.push('每个课程任务都需要课程 ID');
+    }
+
+    return errors;
 }
 
-// 下载原生 Blob 辅助函数
+function updateCodePreviews() {
+    const config = buildConfig();
+    elements.codeConfigJson.textContent = JSON.stringify(config, null, 4);
+    elements.codeGrabberPy.textContent = GRABBER_PYTHON_TEMPLATE;
+
+    const errors = validateConfig();
+    elements.configStatus.textContent = errors.length ? errors[0] : '配置完整，可以生成本地运行包';
+    elements.btnDownloadAll.disabled = errors.length > 0;
+    elements.inputBaseUrl.setAttribute(
+        'aria-invalid',
+        String(Boolean(elements.inputBaseUrl.value) && errors[0] === '请输入不含 /jwglxt 的完整教务系统地址')
+    );
+}
+
+async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand('copy');
+    textarea.remove();
+    if (!copied) throw new Error('Copy command failed');
+}
+
+function flashIconButton(button, iconClass) {
+    const original = button.innerHTML;
+    button.innerHTML = '<i class="fa-solid ' + iconClass + '"></i>';
+    button.style.color = 'var(--success)';
+    window.setTimeout(function () {
+        button.innerHTML = original;
+        button.style.color = '';
+    }, 1400);
+}
+
 function downloadBlob(content, filename, contentType) {
-    const blob = new Blob([content], { type: contentType });
+    const blob = new Blob([content], { type: contentType + ';charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
     document.body.appendChild(link);
     link.click();
-    
-    setTimeout(() => {
-        document.body.removeChild(link);
+    link.remove();
+    window.setTimeout(function () {
         URL.revokeObjectURL(url);
     }, 0);
 }
 
-// 利用 JSZip 在客户端一键打包项目
-function generateZip() {
-    const zip = new JSZip();
-    
-    // 生成 config.json
-    const configJsonText = JSON.stringify(buildConfigJson(), null, 4);
-    
-    // 向 zip 添加文件
-    zip.file("config.json", configJsonText);
-    zip.file("grabber.py", GRABBER_PYTHON_TEMPLATE);
-    zip.file("requirements.txt", REQUIREMENTS_TEXT);
-    zip.file("README.md", README_MARKDOWN_TEMPLATE);
-    
-    // 动画展示生成中状态
-    const originalBtnHTML = elements.btnDownloadAll.innerHTML;
-    elements.btnDownloadAll.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 正在打包生成项目包...`;
+async function generateZip() {
+    const errors = validateConfig();
+    if (errors.length) {
+        window.alert(errors.join('\n'));
+        return;
+    }
+    if (typeof JSZip === 'undefined') {
+        window.alert('ZIP 组件加载失败，请检查网络后刷新页面。');
+        return;
+    }
+
+    const original = elements.btnDownloadAll.innerHTML;
     elements.btnDownloadAll.disabled = true;
-    
-    zip.generateAsync({ type: "blob" })
-       .then(function(content) {
-            const url = URL.createObjectURL(content);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = "zf-grabber-project.zip";
-            document.body.appendChild(link);
-            link.click();
-            
-            setTimeout(() => {
-                document.body.removeChild(link);
-                URL.revokeObjectURL(url);
-                elements.btnDownloadAll.innerHTML = originalBtnHTML;
-                elements.btnDownloadAll.disabled = false;
-            }, 1000);
-       })
-       .catch(err => {
-           console.error("Zip generation error: ", err);
-           alert("打包失败，请检查浏览器控制台报错。");
-           elements.btnDownloadAll.innerHTML = originalBtnHTML;
-           elements.btnDownloadAll.disabled = false;
-       });
+    elements.btnDownloadAll.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Building ZIP…';
+
+    try {
+        const zip = new JSZip();
+        zip.file('config.json', JSON.stringify(buildConfig(), null, 4));
+        zip.file('grabber.py', GRABBER_PYTHON_TEMPLATE);
+        zip.file('requirements.txt', REQUIREMENTS_TEXT);
+        zip.file('README.md', README_MARKDOWN_TEMPLATE);
+        const archive = await zip.generateAsync({ type: 'blob' });
+        downloadBlob(archive, 'zf-grabber-scrapling.zip', 'application/zip');
+        elements.btnDownloadAll.innerHTML = '<i class="fa-solid fa-check"></i> Downloaded';
+    } catch (error) {
+        console.error('ZIP generation failed', error);
+        window.alert('打包失败，请检查浏览器控制台。');
+        elements.btnDownloadAll.innerHTML = original;
+    } finally {
+        window.setTimeout(function () {
+            elements.btnDownloadAll.innerHTML = original;
+            updateCodePreviews();
+        }, 1200);
+    }
 }
 
-// 执行初始化
 document.addEventListener('DOMContentLoaded', init);
